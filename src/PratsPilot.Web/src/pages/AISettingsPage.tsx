@@ -15,6 +15,7 @@ import SaveIcon from '@mui/icons-material/Save'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { apiClient } from '../api/client'
+import { getApiErrorMessage } from '../api/errorMessage'
 import { fallbackModelCatalog, providerDefaults } from '../api/modelCatalog'
 import { SectionHeader } from '../components/SectionHeader'
 
@@ -34,6 +35,13 @@ export function AISettingsPage() {
   const models = useQuery({
     queryKey: ['llmModels', 'global', form.provider],
     queryFn: () => apiClient.getModels(form.provider, true),
+    staleTime: 5 * 60 * 1000,
+  })
+  const loadWithKey = useMutation({
+    mutationFn: () => apiClient.getPersonalModels(form.provider, form.apiKey.trim()),
+    onSuccess: (available) => setForm((current) => ({
+      ...current, model: available.some((item) => item.id === current.model) ? current.model : available[0]?.id ?? '',
+    })),
   })
 
   useEffect(() => {
@@ -56,7 +64,7 @@ export function AISettingsPage() {
       ? models.data.map((model) => model.id)
       : fallbackModelCatalog[form.provider] ?? []
 
-    if (!availableOptions.length || availableOptions.includes(form.model)) {
+    if (!availableOptions.length || form.model) {
       return
     }
 
@@ -67,24 +75,27 @@ export function AISettingsPage() {
     mutationFn: () => apiClient.updateAISettings(form),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['aiSettings'] })
+      queryClient.invalidateQueries({ queryKey: ['llmModels'] })
       setForm((current) => ({ ...current, apiKey: '' }))
     },
   })
 
   function setProvider(provider: string) {
     const defaults = providerDefaults[provider]
+    loadWithKey.reset()
     setForm((current) => ({
       ...current,
       provider,
       model: defaults.model,
       baseUrl: defaults.baseUrl,
+      apiKey: '',
     }))
   }
 
-  const liveModelOptions = models.data?.filter((model) => model.provider === form.provider) ?? []
+  const liveModelOptions = (loadWithKey.data ?? models.data)?.filter((model) => model.provider === form.provider) ?? []
   const fallbackOptions = fallbackModelCatalog[form.provider] ?? []
   const modelOptions = liveModelOptions.length ? liveModelOptions.map((model) => model.id) : fallbackOptions
-  const allModelOptions = modelOptions.length ? modelOptions : [form.model].filter(Boolean)
+  const allModelOptions = [...new Set([...modelOptions, form.model].filter(Boolean))]
   const modelLabels = new Map(liveModelOptions.map((model) => [model.id, model.name]))
   const providerHasKey =
     form.provider === 'Gemini' ? settings.data?.hasGeminiApiKey :
@@ -103,7 +114,7 @@ export function AISettingsPage() {
       <Paper sx={{ p: 3 }}>
         <Grid container spacing={2.4}>
           <Grid size={{ xs: 12, md: 4 }}>
-            <TextField select label="Provider" value={form.provider} onChange={(event) => setProvider(event.target.value)} fullWidth>
+            <TextField select label="Provider" value={form.provider} onChange={(event) => setProvider(event.target.value)} disabled={loadWithKey.isPending} fullWidth>
               <MenuItem value="Gemini">Gemini</MenuItem>
               <MenuItem value="Groq">Groq</MenuItem>
               <MenuItem value="Cerebras">Cerebras</MenuItem>
@@ -111,13 +122,31 @@ export function AISettingsPage() {
             </TextField>
           </Grid>
           <Grid size={{ xs: 12, md: 4 }}>
-            <TextField select label="Model" value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} fullWidth>
-              {allModelOptions.map((model) => (
+            <TextField select={allModelOptions.length > 0 && form.provider === 'OpenRouter'}
+              label={form.provider === 'OpenRouter' ? 'Free model' : 'Model ID'}
+              value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} fullWidth
+              slotProps={{ htmlInput: form.provider !== 'OpenRouter' ? { list: 'global-live-models' } : undefined }}>
+              {form.provider === 'OpenRouter' && allModelOptions.map((model) => (
                 <MenuItem key={model} value={model}>
                   {modelLabels.get(model) ?? model}
                 </MenuItem>
               ))}
             </TextField>
+            <datalist id="global-live-models">
+              {modelOptions.map((model) => <option key={model} value={model}>{modelLabels.get(model)}</option>)}
+            </datalist>
+            {form.provider !== 'OpenRouter' && modelOptions.length > 0 && (
+              <TextField select size="small" fullWidth label="Available models" value={modelOptions.includes(form.model) ? form.model : ''}
+                sx={{ mt: 1 }} onChange={(event) => setForm({ ...form, model: event.target.value })}>
+                {modelOptions.map((model) => <MenuItem key={model} value={model}>{modelLabels.get(model) ?? model}</MenuItem>)}
+              </TextField>
+            )}
+            {(models.isError || (!models.isPending && !liveModelOptions.length)) &&
+              <Typography variant="caption" sx={{ display: 'block' }}>Live list unavailable. Check the provider key or enter a known model ID.</Typography>}
+            {liveModelOptions.length > 0 && form.model && !liveModelOptions.some((item) => item.id === form.model) &&
+              <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+                This saved model is not in the live list. Select a listed model if requests fail.
+              </Typography>}
             {form.provider === 'OpenRouter' && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.8 }}>
                 Defaults to OpenRouter Auto Free. Free models are best-effort and can still be rate limited upstream.
@@ -130,7 +159,7 @@ export function AISettingsPage() {
             )}
             {form.provider === 'Cerebras' && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.8 }}>
-                Cerebras offers a free developer tier with very fast inference; organization rate limits still apply.
+                Model access and charges depend on your Cerebras account.
               </Typography>
             )}
           </Grid>
@@ -163,10 +192,16 @@ export function AISettingsPage() {
               label="API Key"
               type="password"
               value={form.apiKey}
-              onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
+              disabled={loadWithKey.isPending}
+              onChange={(event) => { loadWithKey.reset(); setForm({ ...form, apiKey: event.target.value }) }}
               helperText="Leave empty to keep the existing stored key."
               fullWidth
             />
+            {(form.provider === 'Gemini' || form.provider === 'Groq') && form.apiKey.trim() &&
+              <Button sx={{ mt: 1 }} onClick={() => loadWithKey.mutate()} disabled={loadWithKey.isPending}>
+                {loadWithKey.isPending ? 'Loading...' : 'Load models with this key'}
+              </Button>}
+            {loadWithKey.isError && <Alert severity="error">{getApiErrorMessage(loadWithKey.error)}</Alert>}
           </Grid>
           <Grid size={12}>
             <TextField
@@ -180,11 +215,11 @@ export function AISettingsPage() {
           </Grid>
           <Grid size={12}>
             <Stack direction="row" sx={{ gap: 2, alignItems: 'center', flexWrap: 'wrap' }}>
-              <Button variant="contained" startIcon={<SaveIcon />} onClick={() => save.mutate()} disabled={save.isPending}>
+              <Button variant="contained" startIcon={<SaveIcon />} onClick={() => save.mutate()} disabled={!form.model.trim() || save.isPending || loadWithKey.isPending}>
                 Save Settings
               </Button>
               {save.isSuccess && <Alert severity="success">AI settings saved.</Alert>}
-              {save.isError && <Alert severity="error">Could not save settings.</Alert>}
+              {save.isError && <Alert severity="error">{getApiErrorMessage(save.error, 'Could not save settings.')}</Alert>}
             </Stack>
           </Grid>
         </Grid>

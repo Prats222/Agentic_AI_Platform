@@ -12,5 +12,8 @@ public sealed class LLMChatRequest
     public string SystemPrompt { get; set; } = string.Empty;
     public string? ApiKey { get; set; }
     public string? BaseUrl { get; set; }
+    public bool JsonOutput { get; set; }
+    public System.Text.Json.JsonElement? ResponseJsonSchema { get; set; }
+    public bool PreferLowReasoning { get; set; }
     public IReadOnlyCollection<LLMChatMessage> Messages { get; set; } = Array.Empty<LLMChatMessage>();
 }

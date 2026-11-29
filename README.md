@@ -658,9 +658,10 @@ The project has now grown into a working full-stack agentic AI platform named **
   - Extracts text from text-like files, Word documents, and Excel workbooks for agent context.
   - Delete context documents and detach them from agents.
 - Autopilot page:
-  - Describe a desired outcome.
-  - Draft a workflow from matching existing agents.
-  - Optionally insert human approval gates between drafted agent steps.
+  - Use the model configured in AI Settings to draft one to three task-specific agents, one Python tool, or a workflow.
+  - Review and edit generated artifacts before saving them privately. Agent batches and new workflows are saved in one operation.
+  - Workflow drafts reuse existing agents and copy steps from eligible workflows, including approval gates and their settings. Opt in to tool steps when needed.
+  - Python drafts include a JSON input schema and sample input. Generation and saving check syntax without executing the code. If Gemini 3.5 Flash does not finish the tool draft, Autopilot can retry with Flash-Lite without changing AI Settings. Add any required credentials in Toolbox > Edit > Secrets JSON, then test the tool with sample data.
 - Approvals page:
   - Review workflow payloads waiting at human approval gates.
   - Approve and resume executions.
@@ -676,6 +677,7 @@ The project has now grown into a working full-stack agentic AI platform named **
   - View tools.
   - Create tools.
   - Create Python script tools.
+  - Python tools read JSON from stdin and write JSON to stdout. Read configured secrets from `data["secrets"]`, not environment variables or a `.env` file.
   - Execute tools.
   - Auto-generate sample input from tool input schema.
   - Show tool execution output or validation errors.
@@ -694,10 +696,12 @@ The project has now grown into a working full-stack agentic AI platform named **
   - Select model.
   - Ask direct LLM questions.
   - Display provider errors.
+  - OpenAI (GPT) and Anthropic (Claude) in Chat use a personal API key that is not saved. Use an API project with billing or available credits; a chat login is not an API credential. Claude keys must be scoped to a workspace.
 - AI Settings page:
   - Configure global provider.
   - Configure model, temperature, max tokens, top-p, system prompt, base URL, and API key.
-  - Live/free OpenRouter model loading.
+  - Load live model catalogs for Gemini, Groq, Cerebras, and OpenRouter. OpenRouter lists verified zero-priced choices in free-only mode; other providers' availability and charges depend on the account. Saved models are not silently switched when a provider retires them.
+  - Use `ModelCatalog:ExcludedModels:<Provider>` to hide models that fail with the account configured in that environment. These exclusions do not delete saved settings or chat history.
 - Dark mode and light mode.
 - Theme mode persists in local storage.
  

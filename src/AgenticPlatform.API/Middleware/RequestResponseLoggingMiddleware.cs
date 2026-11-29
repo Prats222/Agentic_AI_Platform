@@ -133,6 +133,7 @@ public sealed class RequestResponseLoggingMiddleware
             || path.StartsWithSegments("/api/v1/ai-settings", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/api/v1/chat", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/api/v1/agents", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/v1/autopilot", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/api/v1/tools", StringComparison.OrdinalIgnoreCase);
     }
 

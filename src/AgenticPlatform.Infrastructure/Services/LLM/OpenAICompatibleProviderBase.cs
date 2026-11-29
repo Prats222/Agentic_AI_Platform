@@ -24,6 +24,12 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
 
     public abstract AIProvider Provider { get; }
     protected virtual string MaxTokensParameter => "max_tokens";
+    protected virtual string Route => "chat/completions";
+    protected virtual string ClientName => "llm";
+    protected virtual bool AllowCustomEndpoint => true;
+
+    protected virtual void SetAuthentication(HttpRequestMessage request, string apiKey) =>
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
     public async Task<LLMChatResponse> ChatAsync(LLMChatRequest request, CancellationToken cancellationToken = default)
     {
@@ -32,15 +38,15 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
             throw new InvalidOperationException($"{_providerName} requires an API key.");
         }
 
-        var endpoint = BuildEndpoint(request.BaseUrl, _defaultBaseUrl, "chat/completions");
+        var endpoint = BuildEndpoint(AllowCustomEndpoint ? request.BaseUrl : null, _defaultBaseUrl, Route);
         var payload = BuildPayload(request, false);
 
-        var client = _httpClientFactory.CreateClient("llm");
+        var client = _httpClientFactory.CreateClient(ClientName);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(payload)
         };
-        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", request.ApiKey);
+        SetAuthentication(httpRequest, request.ApiKey);
 
         using var response = await client.SendAsync(httpRequest, cancellationToken);
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -75,14 +81,14 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
             throw new InvalidOperationException($"{_providerName} requires an API key.");
         }
 
-        var endpoint = BuildEndpoint(request.BaseUrl, _defaultBaseUrl, "chat/completions");
+        var endpoint = BuildEndpoint(AllowCustomEndpoint ? request.BaseUrl : null, _defaultBaseUrl, Route);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(BuildPayload(request, true))
         };
-        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", request.ApiKey);
+        SetAuthentication(httpRequest, request.ApiKey);
 
-        var client = _httpClientFactory.CreateClient("llm");
+        var client = _httpClientFactory.CreateClient(ClientName);
         using var response = await client.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -112,6 +118,10 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
             }
 
             using var document = JsonDocument.Parse(data);
+            if (document.RootElement.TryGetProperty("error", out _))
+            {
+                throw new LLMProviderException(_providerName, System.Net.HttpStatusCode.BadGateway, data);
+            }
             var content = TryReadDeltaContent(document.RootElement);
             if (!string.IsNullOrEmpty(content))
             {
@@ -120,7 +130,7 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
         }
     }
 
-    private object BuildPayload(LLMChatRequest request, bool stream)
+    protected virtual Dictionary<string, object?> BuildPayload(LLMChatRequest request, bool stream)
     {
         return new Dictionary<string, object?>
         {
@@ -133,7 +143,7 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
         };
     }
 
-    private static string TryReadCompletedContent(JsonElement root)
+    protected virtual string TryReadCompletedContent(JsonElement root)
     {
         return root.TryGetProperty("choices", out var choices)
             && choices.ValueKind == JsonValueKind.Array
@@ -145,7 +155,7 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
                 : string.Empty;
     }
 
-    private static string TryReadDeltaContent(JsonElement root)
+    protected virtual string TryReadDeltaContent(JsonElement root)
     {
         return root.TryGetProperty("choices", out var choices)
             && choices.ValueKind == JsonValueKind.Array

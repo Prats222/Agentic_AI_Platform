@@ -6,8 +6,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
 import { apiClient } from '../api/client'
+import { remapWorkflowInput } from '../api/autopilot'
 import { getApiErrorMessage } from '../api/errorMessage'
-import type { Workflow } from '../api/types'
+import type { Workflow, WorkflowStep } from '../api/types'
 import { DataPanel } from '../components/DataPanel'
 import { AdminVerifiedChip } from '../components/AdminVerifiedChip'
 import { ArtifactVisibilityChip, ArtifactVisibilityField } from '../components/ArtifactVisibilityField'
@@ -17,7 +18,7 @@ import { useAuth } from '../state/AuthContext'
 
 type BuilderStep = {
   id: string
-  existingStepId?: string
+  existingStep?: WorkflowStep
   type: 'Agent' | 'Tool' | 'HumanApproval'
   name: string
 }
@@ -96,6 +97,28 @@ export function WorkflowsPage() {
         visibility: workflowVisibility,
       } as const
 
+      const originalIds = [...existingWorkflow.steps].sort((a, b) => a.order - b.order).map((step) => step.id)
+      if (steps.length === originalIds.length && steps.every((step, index) => step.existingStep?.id === originalIds[index])) {
+        return apiClient.updateWorkflow(workflowId, request)
+      }
+
+      const newOrders = new Map(steps.flatMap((step, index) =>
+        step.existingStep ? [[step.existingStep.order, index + 1] as const] : []))
+      const nextSteps = steps.map((step, index) => {
+        const next = buildWorkflowStepRequest(step, index)
+        if (step.existingStep) {
+          next.inputMappingJson = remapWorkflowInput(step.existingStep.inputMappingJson, (order) => {
+            const newOrder = newOrders.get(order)
+            if (!newOrder) throw new Error(`"${step.name}" still depends on step ${order}. Keep that step or remove the dependent step first.`)
+            return newOrder
+          })
+          if (JSON.parse(next.inputMappingJson).unwrapAgentJson === true && steps[index - 1]?.type !== 'Agent') {
+            throw new Error(`"${step.name}" needs an agent immediately before it to prepare its input.`)
+          }
+        }
+        return next
+      })
+
       if (workflowVisibility === 'Private') {
         await apiClient.updateWorkflow(workflowId, request)
       }
@@ -104,8 +127,8 @@ export function WorkflowsPage() {
         await apiClient.deleteWorkflowStep(workflowId, step.id)
       }
 
-      for (const [index, step] of steps.entries()) {
-        await apiClient.createWorkflowStep(workflowId, buildWorkflowStepRequest(step, index))
+      for (const step of nextSteps) {
+        await apiClient.createWorkflowStep(workflowId, step)
       }
 
       if (workflowVisibility === 'Realm') {
@@ -152,12 +175,12 @@ export function WorkflowsPage() {
     setWorkflowName(workflow.name)
     setWorkflowDescription(workflow.description ?? '')
     setWorkflowVisibility(workflow.visibility)
-    setSteps((workflow.steps ?? []).sort((left, right) => left.order - right.order).map((step) => {
+    setSteps([...(workflow.steps ?? [])].sort((left, right) => left.order - right.order).map((step) => {
       const agent = (agents.data?.items ?? []).find((item) => item.id === step.agentId)
       const tool = (tools.data?.items ?? []).find((item) => item.id === step.toolId)
       return {
         id: step.stepType === 'Agent' ? step.agentId ?? step.id : step.stepType === 'Tool' ? step.toolId ?? step.id : 'human-approval',
-        existingStepId: step.id,
+        existingStep: step,
         type: step.stepType as BuilderStep['type'],
         name: agent?.name ?? tool?.name ?? step.name,
       }
@@ -332,15 +355,16 @@ export function WorkflowsPage() {
 function buildWorkflowStepRequest(step: BuilderStep, index: number) {
   return {
     name: step.name,
+    description: step.existingStep?.description,
     order: index + 1,
     stepType: step.type,
     agentId: step.type === 'Agent' ? step.id : undefined,
     toolId: step.type === 'Tool' ? step.id : undefined,
     inputMappingJson: index === 0 ? '{"source":"original"}' : '{}',
-    configurationJson: step.type === 'HumanApproval'
+    configurationJson: step.existingStep?.configurationJson ?? (step.type === 'HumanApproval'
       ? '{"instructions":"Review this output before the workflow continues."}'
-      : '{}',
-    continueOnError: false,
+      : '{}'),
+    continueOnError: step.existingStep?.continueOnError ?? false,
   }
 }
 

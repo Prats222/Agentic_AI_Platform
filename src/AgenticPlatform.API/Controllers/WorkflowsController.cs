@@ -125,6 +125,15 @@ public sealed class WorkflowsController : ControllerBase
         workflow.RealmId = realmId;
         workflow.CreatedByUserId = User.GetUserId();
         workflow.CreatedByDisplayName = User.GetDisplayName();
+        foreach (var step in request.Steps.OrderBy(step => step.Order))
+        {
+            var error = await ValidateStepTargetAsync(workflow.Visibility, step.StepType, step.ToolId, step.AgentId, cancellationToken);
+            if (error is not null)
+            {
+                return BadRequest(ApiResponse<WorkflowDto>.Fail(error));
+            }
+            workflow.Steps.Add(_mapper.Map<WorkflowStep>(step));
+        }
         await _unitOfWork.Workflows.AddAsync(workflow, cancellationToken);
         await _unitOfWork.SaveChangesAsync(cancellationToken);
 

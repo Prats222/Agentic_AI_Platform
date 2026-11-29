@@ -32,4 +32,5 @@ public sealed class StreamChatMessageDto
     public double TopP { get; set; } = 0.9;
     public string SystemPrompt { get; set; } = "You are PratsPilot, a precise AI assistant for building agentic workflows.";
     public string? BaseUrl { get; set; }
+    public string? ApiKey { get; set; }
 }

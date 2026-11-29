@@ -193,6 +193,79 @@ public sealed class AgentsController : ControllerBase
             ApiResponse<AgentDto>.Ok(dto, "Agent created successfully."));
     }
 
+    [HttpPost("batch")]
+    [Authorize(Roles = $"{ApplicationRoles.Admin},{ApplicationRoles.Developer}")]
+    public async Task<ActionResult<ApiResponse<IReadOnlyList<AgentDto>>>> CreateBatch(
+        List<AgentBatchItem> request, CancellationToken cancellationToken)
+    {
+        var realmId = RealmAccess.ResolveRealmId(this);
+        if (!RealmAccess.CanAccessRealm(this, realmId))
+        {
+            return Forbid();
+        }
+        if (request.Count is < 1 or > 3 || request.Any(item => item is null || item.Agent is null))
+        {
+            return BadRequest(ApiResponse<IReadOnlyList<AgentDto>>.Fail("Submit between one and three agents."));
+        }
+
+        var names = request.Select(item => item.Agent.Name.Trim()).ToArray();
+        if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length
+            || await _unitOfWork.Agents.AnyAsync(agent => agent.RealmId == realmId && names.Contains(agent.Name), cancellationToken))
+        {
+            return Conflict(ApiResponse<IReadOnlyList<AgentDto>>.Fail("Choose distinct names that are not already in use."));
+        }
+
+        var validator = new AgenticPlatform.Core.Validators.Agents.CreateAgentDtoValidator();
+        var result = new List<Agent>();
+        foreach (var item in request)
+        {
+            item.Agent.Name = item.Agent.Name.Trim();
+            var validation = await validator.ValidateAsync(item.Agent, cancellationToken);
+            if (!validation.IsValid)
+            {
+                return BadRequest(ApiResponse<IReadOnlyList<AgentDto>>.Fail(
+                    validation.Errors[0].ErrorMessage));
+            }
+
+            var ids = (item.ToolIds ?? []).Distinct().ToArray();
+            if (ids.Length > 10)
+            {
+                return BadRequest(ApiResponse<IReadOnlyList<AgentDto>>.Fail("Select at most ten tools per agent."));
+            }
+            var tools = ids.Length == 0 ? [] : await _unitOfWork.Tools.Query().InRealm(realmId)
+                .VisibleTo(User.GetUserId(), User.IsAdmin())
+                .Where(tool => tool.IsEnabled && ids.Contains(tool.Id)).ToListAsync(cancellationToken);
+            if (tools.Count != ids.Length || item.Agent.Visibility == ArtifactVisibility.Realm
+                && tools.Any(tool => tool.Visibility == ArtifactVisibility.Private))
+            {
+                return BadRequest(ApiResponse<IReadOnlyList<AgentDto>>.Fail("A selected tool is unavailable to this agent."));
+            }
+
+            var agent = _mapper.Map<Agent>(item.Agent);
+            agent.RealmId = realmId;
+            agent.CreatedByUserId = User.GetUserId();
+            agent.CreatedByDisplayName = User.GetDisplayName();
+            agent.Tools = tools;
+            result.Add(agent);
+        }
+
+        foreach (var agent in result)
+        {
+            await _unitOfWork.Agents.AddAsync(agent, cancellationToken);
+        }
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(ApiResponse<IReadOnlyList<AgentDto>>.Fail("No agents were saved. Check for duplicate names or removed tools."));
+        }
+        return StatusCode(201, ApiResponse<IReadOnlyList<AgentDto>>.Ok(_mapper.Map<List<AgentDto>>(result)));
+    }
+
+    public sealed record AgentBatchItem(CreateAgentDto Agent, List<Guid>? ToolIds);
+
     [HttpPut("{id:guid}")]
     [Authorize(Roles = $"{ApplicationRoles.Admin},{ApplicationRoles.Developer}")]
     [ProducesResponseType(typeof(ApiResponse<AgentDto>), StatusCodes.Status200OK)]

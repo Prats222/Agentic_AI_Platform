@@ -78,7 +78,7 @@ export function AdminUsersPage() {
           icon={<PeopleAltIcon />}
           label="Total users"
           value={users.data?.totalCount}
-          detail="Registered and seeded accounts"
+          detail="All user accounts"
           loading={users.isLoading}
         />
         <UserMetric
@@ -132,10 +132,7 @@ export function AdminUsersPage() {
                 }}
               >
                 <Box sx={{ minWidth: 0 }}>
-                  <Stack direction="row" sx={{ alignItems: 'center', gap: 0.8 }}>
-                    <Typography sx={{ fontWeight: 800 }} noWrap>{user.displayName}</Typography>
-                    {user.isDemoUser && <Chip size="small" label="Demo" />}
-                  </Stack>
+                  <Typography sx={{ fontWeight: 800 }} noWrap>{user.displayName}</Typography>
                   <Typography variant="caption" color="text.secondary" noWrap>{user.email}</Typography>
                 </Box>
                 <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
@@ -176,10 +173,7 @@ export function AdminUsersPage() {
             label: 'User',
             render: (row) => (
               <Box>
-                <Stack direction="row" sx={{ alignItems: 'center', gap: 0.8, flexWrap: 'wrap' }}>
-                  <Typography sx={{ fontWeight: 900 }}>{row.displayName}</Typography>
-                  {row.isDemoUser && <Chip size="small" label="Demo" />}
-                </Stack>
+                <Typography sx={{ fontWeight: 900 }}>{row.displayName}</Typography>
                 <Typography variant="caption" color="text.secondary">{row.email}</Typography>
                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                   Joined {new Date(row.createdAt).toLocaleDateString()}

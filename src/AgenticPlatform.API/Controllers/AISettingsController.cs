@@ -5,10 +5,9 @@ using AgenticPlatform.Core.Interfaces;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System.Net;
-using System.Globalization;
+using AgenticPlatform.Core.Enums;
+using AgenticPlatform.Infrastructure.Services.LLM;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace AgenticPlatform.API.Controllers;
 
@@ -19,18 +18,18 @@ namespace AgenticPlatform.API.Controllers;
 public sealed class AISettingsController : ControllerBase
 {
     private readonly IAISettingsService _aiSettingsService;
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ModelCatalogService _modelCatalog;
     private readonly ILLMProviderFactory _llmProviderFactory;
     private readonly IWebSearchService _webSearchService;
 
     public AISettingsController(
         IAISettingsService aiSettingsService,
-        IHttpClientFactory httpClientFactory,
+        ModelCatalogService modelCatalog,
         ILLMProviderFactory llmProviderFactory,
         IWebSearchService webSearchService)
     {
         _aiSettingsService = aiSettingsService;
-        _httpClientFactory = httpClientFactory;
+        _modelCatalog = modelCatalog;
         _llmProviderFactory = llmProviderFactory;
         _webSearchService = webSearchService;
     }
@@ -80,16 +79,51 @@ public sealed class AISettingsController : ControllerBase
     }
 
     [HttpGet("models")]
-    [AllowAnonymous]
-    [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any, VaryByQueryKeys = new[] { "provider", "freeOnly" })]
-    [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<LLMModelDto>>), StatusCodes.Status200OK)]
-    public ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>> GetModels(
-        [FromQuery] string provider,
-        [FromQuery] bool freeOnly = true)
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public Task<ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>>> GetModels(
+        [FromQuery] AIProvider provider, CancellationToken cancellationToken, [FromQuery] bool freeOnly = true)
     {
-        var models = GetStaticModels(provider, freeOnly);
-        return Ok(ApiResponse<IReadOnlyList<LLMModelDto>>.Ok(models));
+        if (provider is not (AIProvider.Gemini or AIProvider.Groq or AIProvider.Cerebras or AIProvider.OpenRouter))
+        {
+            return Task.FromResult<ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>>>(BadRequest());
+        }
+        return ListModelsAsync(provider, freeOnly, null, cancellationToken);
     }
+
+    [HttpPost("models/personal")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public Task<ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>>> GetPersonalModels(
+        PersonalModelCatalogRequest request, CancellationToken cancellationToken)
+    {
+        if (request.Provider is not (AIProvider.OpenAI or AIProvider.Anthropic or AIProvider.Gemini or AIProvider.Groq)
+            || string.IsNullOrWhiteSpace(request.ApiKey) || request.ApiKey.Length > 4000)
+        {
+            return Task.FromResult<ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>>>(
+                BadRequest(ApiResponse<IReadOnlyList<LLMModelDto>>.Fail("A valid provider and API key are required.")));
+        }
+        return ListModelsAsync(request.Provider, false, request.ApiKey.Trim(), cancellationToken);
+    }
+
+    private async Task<ActionResult<ApiResponse<IReadOnlyList<LLMModelDto>>>> ListModelsAsync(
+        AIProvider provider, bool freeOnly, string? apiKey, CancellationToken ct)
+    {
+        try
+        {
+            var models = await _modelCatalog.ListAsync(provider, freeOnly, apiKey, ct);
+            return Ok(ApiResponse<IReadOnlyList<LLMModelDto>>.Ok(models));
+        }
+        catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+        {
+            return BadRequest(ApiResponse<IReadOnlyList<LLMModelDto>>.Fail("The provider rejected the API key. Check the key and API project access."));
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            error is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            return StatusCode(503, ApiResponse<IReadOnlyList<LLMModelDto>>.Fail("The provider model catalog is temporarily unavailable."));
+        }
+    }
+
+    public sealed record PersonalModelCatalogRequest(AIProvider Provider, string ApiKey);
 
     [HttpPost("test")]
     [Authorize(Roles = $"{ApplicationRoles.Admin},{ApplicationRoles.Developer}")]
@@ -160,164 +194,5 @@ public sealed class AISettingsController : ControllerBase
             Content = response.Content,
             RawResponseJson = response.RawResponseJson
         }, "Chat completed successfully."));
-    }
-
-    private async Task<IReadOnlyList<LLMModelDto>> GetOpenRouterModelsAsync(
-        bool freeOnly,
-        CancellationToken cancellationToken)
-    {
-        using var response = await _httpClientFactory
-            .CreateClient("llm")
-            .GetAsync("https://openrouter.ai/api/v1/models", cancellationToken);
-
-        response.EnsureSuccessStatusCode();
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-
-        if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-        {
-            return Array.Empty<LLMModelDto>();
-        }
-
-        var models = new List<LLMModelDto>();
-        foreach (var item in data.EnumerateArray())
-        {
-            var id = ReadString(item, "id");
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                continue;
-            }
-
-            var pricing = item.TryGetProperty("pricing", out var pricingElement)
-                ? pricingElement
-                : default;
-
-            var promptPrice = ReadDecimal(pricing, "prompt");
-            var completionPrice = ReadDecimal(pricing, "completion");
-            var isFree = promptPrice == 0 && completionPrice == 0;
-
-            if ((freeOnly && !isFree) || !IsTextModel(item))
-            {
-                continue;
-            }
-
-            models.Add(new LLMModelDto
-            {
-                Id = id,
-                Name = ReadString(item, "name") ?? id,
-                Provider = "OpenRouter",
-                Description = ReadString(item, "description"),
-                ContextLength = ReadInt(item, "context_length"),
-                PromptPrice = promptPrice,
-                CompletionPrice = completionPrice,
-                IsFree = isFree
-            });
-        }
-
-        return models
-            .OrderByDescending(model => model.Id.Contains(":free", StringComparison.OrdinalIgnoreCase))
-            .ThenBy(model => model.Name)
-            .ToArray();
-    }
-
-    private static IReadOnlyList<LLMModelDto> GetStaticModels(string provider, bool freeOnly)
-    {
-        var normalizedProvider = provider.Trim();
-        var models = normalizedProvider.ToLowerInvariant() switch
-        {
-            "gemini" => new[]
-            {
-                StaticModel("Gemini", "gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"),
-                StaticModel("Gemini", "gemini-3.5-flash", "Gemini 3.5 Flash"),
-                StaticModel("Gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
-            },
-            "openrouter" => new[]
-            {
-                StaticModel("OpenRouter", "openrouter/free", "OpenRouter Auto Free"),
-                StaticModel("OpenRouter", "google/gemma-4-31b-it:free", "Gemma 4 31B Free"),
-                StaticModel("OpenRouter", "google/gemma-4-26b-a4b-it:free", "Gemma 4 26B Free"),
-                StaticModel("OpenRouter", "qwen/qwen3-coder:free", "Qwen3 Coder Free")
-            },
-            "groq" => new[]
-            {
-                StaticModel("Groq", "meta-llama/llama-4-scout-17b-16e-instruct", "Llama 4 Scout 17B (30K TPM)"),
-                StaticModel("Groq", "llama-3.1-8b-instant", "Llama 3.1 8B Instant"),
-                StaticModel("Groq", "llama-3.3-70b-versatile", "Llama 3.3 70B Versatile"),
-                StaticModel("Groq", "qwen/qwen3-32b", "Qwen3 32B")
-            },
-            "cerebras" => new[]
-            {
-                StaticModel("Cerebras", "gpt-oss-120b", "GPT OSS 120B (64K TPM)"),
-                StaticModel("Cerebras", "zai-glm-4.7", "Z.ai GLM 4.7 Preview")
-            },
-            _ => Array.Empty<LLMModelDto>()
-        };
-
-        return freeOnly ? models.Where(model => model.IsFree).ToArray() : models;
-    }
-
-    private static LLMModelDto StaticModel(string provider, string id, string name)
-    {
-        return new LLMModelDto
-        {
-            Id = id,
-            Name = name,
-            Provider = provider,
-            IsFree = true
-        };
-    }
-
-    private static string? ReadString(JsonElement item, string propertyName)
-    {
-        return item.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
-
-    private static int? ReadInt(JsonElement item, string propertyName)
-    {
-        return item.TryGetProperty(propertyName, out var value) && value.TryGetInt32(out var number)
-            ? number
-            : null;
-    }
-
-    private static decimal ReadDecimal(JsonElement item, string propertyName)
-    {
-        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(propertyName, out var value))
-        {
-            return 0;
-        }
-
-        return value.ValueKind switch
-        {
-            JsonValueKind.Number when value.TryGetDecimal(out var number) => number,
-            JsonValueKind.String when decimal.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number,
-            _ => 0
-        };
-    }
-
-    private static bool IsTextModel(JsonElement item)
-    {
-        if (!item.TryGetProperty("architecture", out var architecture))
-        {
-            return true;
-        }
-
-        return HasModality(architecture, "input_modalities", "text")
-            && HasModality(architecture, "output_modalities", "text");
-    }
-
-    private static bool HasModality(JsonElement architecture, string propertyName, string modality)
-    {
-        if (!architecture.TryGetProperty(propertyName, out var modalities) || modalities.ValueKind != JsonValueKind.Array)
-        {
-            return true;
-        }
-
-        return modalities
-            .EnumerateArray()
-            .Any(value => value.ValueKind == JsonValueKind.String
-                && value.GetString()?.Equals(modality, StringComparison.OrdinalIgnoreCase) == true);
     }
 }

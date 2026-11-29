@@ -135,6 +135,8 @@ export type WorkflowStep = {
   toolId?: string
   agentId?: string
   inputMappingJson: string
+  configurationJson: string
+  continueOnError: boolean
 }
 
 export type Workflow = {
@@ -159,6 +161,7 @@ export type CreateWorkflowRequest = {
   description?: string
   status: string
   visibility: ArtifactVisibility
+  steps?: CreateWorkflowStepRequest[]
 }
 
 export type UpdateWorkflowRequest = CreateWorkflowRequest
@@ -273,6 +276,7 @@ export type StreamChatRequest = {
   topP: number
   systemPrompt: string
   baseUrl?: string
+  apiKey?: string
 }
 
 export type LLMModel = {

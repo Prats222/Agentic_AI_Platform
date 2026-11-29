@@ -10,7 +10,8 @@ public sealed class WorkflowMappingProfile : Profile
     public WorkflowMappingProfile()
     {
         CreateMap<Workflow, WorkflowDto>();
-        CreateMap<CreateWorkflowDto, Workflow>();
+        CreateMap<CreateWorkflowDto, Workflow>()
+            .ForMember(destination => destination.Steps, options => options.Ignore());
         CreateMap<UpdateWorkflowDto, Workflow>()
             .ForMember(destination => destination.Id, options => options.Ignore())
             .ForMember(destination => destination.CreatedAt, options => options.Ignore())

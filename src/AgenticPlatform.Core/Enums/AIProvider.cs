@@ -7,5 +7,7 @@ public enum AIProvider
     OpenRouter = 3,
     Groq = 4,
     DeepSeek = 5,
-    Cerebras = 6
+    Cerebras = 6,
+    OpenAI = 7,
+    Anthropic = 8
 }

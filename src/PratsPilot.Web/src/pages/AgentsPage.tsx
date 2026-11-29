@@ -46,6 +46,7 @@ export function AgentsPage() {
     queryKey: ['llmModels', 'agent', form.aiProvider],
     queryFn: () => apiClient.getModels(form.aiProvider, true),
     enabled: !form.useGlobalAISettings,
+    staleTime: 5 * 60 * 1000,
   })
 
   useEffect(() => {
@@ -53,7 +54,7 @@ export function AgentsPage() {
       ? models.data.map((model) => model.id)
       : fallbackModelCatalog[form.aiProvider] ?? []
 
-    if (form.useGlobalAISettings || !availableOptions.length || availableOptions.includes(form.aiModel)) {
+    if (form.useGlobalAISettings || !availableOptions.length || form.aiModel) {
       return
     }
 
@@ -147,7 +148,7 @@ export function AgentsPage() {
   const liveModelOptions = models.data?.filter((model) => model.provider === form.aiProvider) ?? []
   const fallbackOptions = fallbackModelCatalog[form.aiProvider] ?? []
   const modelOptions = liveModelOptions.length ? liveModelOptions.map((model) => model.id) : fallbackOptions
-  const allModelOptions = modelOptions.length ? modelOptions : [form.aiModel].filter(Boolean)
+  const allModelOptions = [...new Set([...modelOptions, form.aiModel].filter(Boolean))]
   const modelLabels = new Map(liveModelOptions.map((model) => [model.id, model.name]))
   const toolOptions = useMemo(() => sortTools(tools.data?.items ?? []), [tools.data])
   const latestCustomToolIds = useMemo(() => new Set(getLatestCustomTools(tools.data?.items ?? []).map((tool) => tool.id)), [tools.data])
@@ -206,6 +207,10 @@ export function AgentsPage() {
                     </MenuItem>
                   ))}
                 </TextField>
+                {(models.isError || (!models.isPending && !liveModelOptions.length)) &&
+                  <Typography variant="caption" sx={{ display: 'block' }}>Live catalog unavailable. Check AI Settings.</Typography>}
+                {liveModelOptions.length > 0 && form.aiModel && !liveModelOptions.some((item) => item.id === form.aiModel) &&
+                  <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>This saved model is not in the live list.</Typography>}
                 {form.aiProvider === 'OpenRouter' && (
                   <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.8 }}>
                     OpenRouter uses Auto Free by default. Free model availability can still change or rate limit.

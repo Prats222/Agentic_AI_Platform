@@ -129,8 +129,10 @@ public sealed class ExecutionService : IExecutionService
         var currentInputJson = execution.InputJson;
         var stepOutputs = new List<WorkflowStepRuntimeOutput>();
 
-        foreach (var step in execution.Workflow.Steps.OrderBy(step => step.Order))
+        var orderedSteps = execution.Workflow.Steps.OrderBy(step => step.Order).ToArray();
+        for (var index = 0; index < orderedSteps.Length; index++)
         {
+            var step = orderedSteps[index];
             try
             {
                 AddLog(execution.Id, ExecutionLogLevel.Information, $"Step {step.Order}: {step.Name} started.");
@@ -147,7 +149,10 @@ public sealed class ExecutionService : IExecutionService
                 }
                 else
                 {
-                    stepOutputJson = await RunAgentStepAsync(execution.Id, step, stepInputJson, cancellationToken);
+                    var next = index + 1 < orderedSteps.Length ? orderedSteps[index + 1] : null;
+                    var handoffTool = next?.StepType == WorkflowStepType.Tool && UsesAgentJson(next.InputMappingJson)
+                        ? next.Tool : null;
+                    stepOutputJson = await RunAgentStepAsync(execution.Id, step, stepInputJson, handoffTool, cancellationToken);
                 }
 
                 currentInputJson = stepOutputJson;
@@ -226,6 +231,34 @@ public sealed class ExecutionService : IExecutionService
         }
 
         var selectedJson = ResolveMappingSource(mapping, originalInputJson, previousOutputJson, stepOutputs);
+
+        if (mapping.TryGetProperty("unwrapAgentJson", out var unwrap) && unwrap.ValueKind == JsonValueKind.True)
+        {
+            using var agentOutput = JsonDocument.Parse(selectedJson);
+            if (agentOutput.RootElement.ValueKind == JsonValueKind.Object
+                && TryGetStringProperty(agentOutput.RootElement, "output", out var content))
+            {
+                var candidate = content.Trim();
+                if (candidate.StartsWith("```", StringComparison.Ordinal) && candidate.EndsWith("```", StringComparison.Ordinal))
+                {
+                    var newline = candidate.IndexOf('\n');
+                    if (newline >= 0 && newline < candidate.Length - 3)
+                    {
+                        candidate = candidate[(newline + 1)..^3];
+                    }
+                }
+                try
+                {
+                    using var parsed = JsonDocument.Parse(candidate);
+                    if (parsed.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        return parsed.RootElement.GetRawText();
+                    }
+                }
+                catch (JsonException) { }
+            }
+            throw new InvalidOperationException("The previous agent must return a JSON object matching the tool input schema.");
+        }
 
         if (TryGetStringProperty(mapping, "template", out var template))
         {
@@ -388,7 +421,14 @@ public sealed class ExecutionService : IExecutionService
         return result.ResultJson;
     }
 
-    private async Task<string> RunAgentStepAsync(Guid executionId, WorkflowStep step, string inputJson, CancellationToken cancellationToken)
+    private static bool UsesAgentJson(string inputMappingJson)
+    {
+        using var document = JsonDocument.Parse(inputMappingJson);
+        return document.RootElement.ValueKind == JsonValueKind.Object
+            && document.RootElement.TryGetProperty("unwrapAgentJson", out var unwrap) && unwrap.ValueKind == JsonValueKind.True;
+    }
+
+    private async Task<string> RunAgentStepAsync(Guid executionId, WorkflowStep step, string inputJson, Tool? handoffTool, CancellationToken cancellationToken)
     {
         if (step.AgentId is null)
         {
@@ -396,7 +436,7 @@ public sealed class ExecutionService : IExecutionService
         }
 
         var prompt = BuildPromptFromJson(inputJson);
-        var response = await RunAgentByIdAsync(step.AgentId.Value, prompt, executionId, cancellationToken);
+        var response = await RunAgentByIdAsync(step.AgentId.Value, prompt, executionId, cancellationToken, handoffTool);
 
         return JsonSerializer.Serialize(new
         {
@@ -467,7 +507,7 @@ public sealed class ExecutionService : IExecutionService
         });
     }
 
-    private async Task<AgentRunResult> RunAgentByIdAsync(Guid agentId, string prompt, Guid executionId, CancellationToken cancellationToken)
+    private async Task<AgentRunResult> RunAgentByIdAsync(Guid agentId, string prompt, Guid executionId, CancellationToken cancellationToken, Tool? handoffTool = null)
     {
         var agent = await _dbContext.Agents
             .AsNoTracking()
@@ -480,6 +520,12 @@ public sealed class ExecutionService : IExecutionService
             throw new InvalidOperationException("Agent target was not found.");
         }
 
+        if (handoffTool is not null)
+        {
+            // The next workflow step, not this agent, is responsible for calling this tool.
+            var attached = agent.Tools.FirstOrDefault(tool => tool.Id == handoffTool.Id);
+            if (attached is not null) agent.Tools.Remove(attached);
+        }
         var webContext = await TryBuildWebSearchContextAsync(agent, prompt, executionId, cancellationToken);
         var toolContexts = await ExecuteMatchingAttachedToolsAsync(agent, prompt, executionId, cancellationToken);
         var enrichedPrompt = BuildAgentRuntimePrompt(agent, prompt, webContext, toolContexts);
@@ -487,6 +533,19 @@ public sealed class ExecutionService : IExecutionService
         if (chatRequest is null)
         {
             throw new InvalidOperationException("Agent target was not found.");
+        }
+        if (handoffTool is not null)
+        {
+            chatRequest.SystemPrompt += $"""
+
+                Workflow handoff: the next step will execute the tool {handoffTool.Name}.
+                Prepare its input as one JSON object matching the schema below. Use this output format
+                instead of prose, a Markdown block, or an API payload with different field names.
+                Do not call that tool, claim the external action succeeded, or include a secrets field.
+                Preserve safe defaults. Never invent credentials, project identifiers, or a request to disable dry-run.
+                If required information is missing, ask for it rather than inventing it.
+                Tool input schema: {handoffTool.InputSchemaJson}
+                """;
         }
         var messages = chatRequest.Messages
             .Select((message, index) => index == chatRequest.Messages.Count - 1

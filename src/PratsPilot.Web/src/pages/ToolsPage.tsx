@@ -14,6 +14,7 @@ import { AdminVerifiedChip } from '../components/AdminVerifiedChip'
 import { ArtifactVisibilityChip, ArtifactVisibilityField } from '../components/ArtifactVisibilityField'
 import { PublishArtifactButton } from '../components/PublishArtifactButton'
 import { SectionHeader } from '../components/SectionHeader'
+import { PythonToolContract } from '../components/PythonToolContract'
 import { useAuth } from '../state/AuthContext'
 
 export function ToolsPage() {
@@ -84,10 +85,7 @@ export function ToolsPage() {
       <Stack spacing={2.5}>
         <Paper ref={formRef} sx={{ p: 3 }}>
           <Typography variant="h5">{editingToolId ? 'Edit Tool' : 'Create Tool'}</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Python tools receive input JSON on stdin and should print JSON to stdout.
-          </Typography>
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1fr 1fr' }, gap: 2 }}>
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: 'repeat(2, minmax(0, 1fr))' }, gap: 2, mt: 2 }}>
             <TextField label="Tool Name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} fullWidth />
             <TextField select label="Category" value={form.category} onChange={(event) => setForm({ ...form, category: event.target.value })} fullWidth>
               <MenuItem value="PythonScript">PythonScript</MenuItem>
@@ -114,6 +112,7 @@ export function ToolsPage() {
               fullWidth
               sx={{ ...resizableTextAreaSx, '& textarea': { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 13 } }}
             />
+            {form.category === 'PythonScript' && <Box sx={{ gridColumn: '1 / -1', minWidth: 0 }}><PythonToolContract /></Box>}
             <TextField
               label={form.category === 'PythonScript' ? 'Python Script' : 'Endpoint / Configuration'}
               value={form.endpointUrl}

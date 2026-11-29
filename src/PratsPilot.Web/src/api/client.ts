@@ -111,6 +111,11 @@ export const apiClient = {
   getDemoCatalog: () => unwrap<DemoCatalog>(api.get('/demo/catalog', { params: noCacheParams() })),
   getAgents: () => unwrap<PagedResult<Agent>>(api.get('/agents', { params: { pageSize: 50, ...noCacheParams() } })),
   createAgent: (request: CreateAgentRequest) => unwrap<Agent>(api.post('/agents', request)),
+  createAgentBatch: (request: Array<{ agent: CreateAgentRequest; toolIds: string[] }>) =>
+    unwrap<Agent[]>(api.post('/agents/batch', request)),
+  generateAutopilotDraft: (request: { kind: string; prompt: string; agentCount: number; catalog: unknown; requiredToolIds?: string[] }) =>
+    unwrap<unknown>(api.post('/autopilot/draft', request, { timeout: 125000 })),
+  checkAutopilotPython: (script: string) => api.post('/autopilot/check-python', { script }),
   updateAgent: (id: string, request: UpdateAgentRequest) => unwrap<Agent>(api.put(`/agents/${id}`, request)),
   setAgentTools: (id: string, toolIds: string[]) => unwrap<Agent>(api.put(`/agents/${id}/tools`, { toolIds })),
   setAgentContextDocuments: (id: string, contextDocumentIds: string[]) =>
@@ -144,6 +149,8 @@ export const apiClient = {
   getAISettings: () => unwrap<AISettings>(api.get('/ai-settings')),
   getModels: (provider: string, freeOnly = true) =>
     unwrap<LLMModel[]>(api.get('/ai-settings/models', { params: { provider, freeOnly } })),
+  getPersonalModels: (provider: string, apiKey: string) =>
+    unwrap<LLMModel[]>(api.post('/ai-settings/models/personal', { provider, apiKey })),
   updateAISettings: (settings: Partial<AISettings> & { apiKey?: string }) =>
     unwrap<AISettings>(api.put('/ai-settings', settings)),
   startExecution: (targetType: 'Agent' | 'Workflow', targetId: string, inputJson: string) =>

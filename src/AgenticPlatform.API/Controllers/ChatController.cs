@@ -81,6 +81,19 @@ public sealed class ChatController : ControllerBase
             return;
         }
 
+        if (request.Provider is AgenticPlatform.Core.Enums.AIProvider.OpenAI or AgenticPlatform.Core.Enums.AIProvider.Anthropic
+            && (string.IsNullOrWhiteSpace(request.ApiKey) || request.ApiKey.Length > 4000))
+        {
+            await WriteEventAsync("error", new { message = "Enter your own provider API key. A chat subscription does not include API access." }, cancellationToken);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Model) || request.Model.Length > 150)
+        {
+            await WriteEventAsync("error", new { message = "Select a valid model before sending a message." }, cancellationToken);
+            return;
+        }
+
         try
         {
             var conversation = await _chatService.GetOrCreateConversationAsync(
@@ -140,7 +153,8 @@ public sealed class ChatController : ControllerBase
                 MaxTokens = Math.Clamp(request.MaxTokens, 1, 4096),
                 TopP = request.TopP,
                 SystemPrompt = request.SystemPrompt,
-                BaseUrl = request.BaseUrl
+                BaseUrl = request.BaseUrl,
+                ApiKey = request.ApiKey
             };
             var chatRequest = await _aiSettingsService.BuildDirectChatRequestAsync(directRequest, cancellationToken);
             chatRequest.Messages = messages;
@@ -171,6 +185,15 @@ public sealed class ChatController : ControllerBase
         catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
         {
             _logger.LogInformation("Chat stream was cancelled by the client.");
+        }
+        catch (LLMProviderException) when (request.Provider is AgenticPlatform.Core.Enums.AIProvider.OpenAI
+            or AgenticPlatform.Core.Enums.AIProvider.Anthropic)
+        {
+            _logger.LogWarning("Personal {Provider} API request failed.", request.Provider);
+            await WriteEventAsync("error", new
+            {
+                message = "The provider rejected the request. Check the API key, billing or credits, model access, and rate limits."
+            }, CancellationToken.None);
         }
         catch (Exception exception)
         {

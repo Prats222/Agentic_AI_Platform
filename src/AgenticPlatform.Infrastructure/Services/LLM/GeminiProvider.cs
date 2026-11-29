@@ -29,11 +29,13 @@ public sealed class GeminiProvider : ILLMProvider
         var baseUrl = string.IsNullOrWhiteSpace(request.BaseUrl)
             ? "https://generativelanguage.googleapis.com/v1beta"
             : request.BaseUrl.TrimEnd('/');
-        var endpoint = $"{baseUrl}/models/{Uri.EscapeDataString(request.Model)}:generateContent?key={Uri.EscapeDataString(request.ApiKey)}";
+        var endpoint = $"{baseUrl}/models/{Uri.EscapeDataString(request.Model)}:generateContent";
         var payload = BuildPayload(request);
 
         var client = _httpClientFactory.CreateClient("llm");
-        using var response = await client.PostAsJsonAsync(endpoint, payload, cancellationToken);
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = JsonContent.Create(payload) };
+        httpRequest.Headers.Add("x-goog-api-key", request.ApiKey);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -70,12 +72,13 @@ public sealed class GeminiProvider : ILLMProvider
         var baseUrl = string.IsNullOrWhiteSpace(request.BaseUrl)
             ? "https://generativelanguage.googleapis.com/v1beta"
             : request.BaseUrl.TrimEnd('/');
-        var endpoint = $"{baseUrl}/models/{Uri.EscapeDataString(request.Model)}:streamGenerateContent?alt=sse&key={Uri.EscapeDataString(request.ApiKey)}";
+        var endpoint = $"{baseUrl}/models/{Uri.EscapeDataString(request.Model)}:streamGenerateContent?alt=sse";
         var client = _httpClientFactory.CreateClient("llm");
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(BuildPayload(request))
         };
+        httpRequest.Headers.Add("x-goog-api-key", request.ApiKey);
         using var response = await client.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -109,6 +112,25 @@ public sealed class GeminiProvider : ILLMProvider
 
     private static object BuildPayload(LLMChatRequest request)
     {
+        var generationConfig = new Dictionary<string, object>
+        {
+            ["temperature"] = request.Temperature,
+            ["topP"] = request.TopP,
+            ["maxOutputTokens"] = request.MaxTokens
+        };
+        if (request.JsonOutput)
+        {
+            generationConfig["responseMimeType"] = "application/json";
+            if (request.ResponseJsonSchema is { } schema)
+            {
+                generationConfig["responseJsonSchema"] = schema;
+            }
+        }
+        if (request.PreferLowReasoning && request.Model.StartsWith("gemini-3", StringComparison.OrdinalIgnoreCase))
+        {
+            generationConfig["thinkingConfig"] = new { thinkingLevel = "LOW" };
+        }
+
         return new
         {
             systemInstruction = new
@@ -120,12 +142,7 @@ public sealed class GeminiProvider : ILLMProvider
                 role = message.Role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? "model" : "user",
                 parts = new[] { new { text = message.Content } }
             }),
-            generationConfig = new
-            {
-                temperature = request.Temperature,
-                topP = request.TopP,
-                maxOutputTokens = request.MaxTokens
-            }
+            generationConfig
         };
     }
 
@@ -147,9 +164,10 @@ public sealed class GeminiProvider : ILLMProvider
             return string.Empty;
         }
 
-        return parts[0].TryGetProperty("text", out var textElement)
-            ? textElement.GetString() ?? string.Empty
-            : string.Empty;
+        return string.Concat(parts.EnumerateArray().Where(part =>
+                !part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True)
+            .Select(part => part.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+                ? text.GetString() : null));
     }
 
     private static string TryReadFinishReason(JsonElement root)

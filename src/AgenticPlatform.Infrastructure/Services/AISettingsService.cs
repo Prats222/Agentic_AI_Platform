@@ -27,6 +27,17 @@ public sealed class AISettingsService : IAISettingsService
     {
         var settings = await GetOrCreateGlobalSettingsAsync(cancellationToken);
 
+        // Retire the legacy single-key slot before switching providers.
+        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            var previousKey = GetProviderApiKey(settings, settings.Provider);
+            if (!string.IsNullOrWhiteSpace(previousKey))
+            {
+                SetProviderApiKey(settings, settings.Provider, previousKey);
+            }
+            settings.ApiKey = null;
+        }
+
         settings.Provider = request.Provider;
         settings.Model = request.Model.Trim();
         settings.Temperature = request.Temperature;
@@ -36,7 +47,6 @@ public sealed class AISettingsService : IAISettingsService
         if (!string.IsNullOrWhiteSpace(request.ApiKey))
         {
             SetProviderApiKey(settings, request.Provider, request.ApiKey.Trim());
-            settings.ApiKey = request.ApiKey.Trim();
         }
         settings.BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? null : request.BaseUrl.Trim();
         settings.UpdatedAt = DateTimeOffset.UtcNow;
@@ -108,6 +118,19 @@ public sealed class AISettingsService : IAISettingsService
 
     public async Task<LLMChatRequest> BuildDirectChatRequestAsync(DirectChatDto request, CancellationToken cancellationToken = default)
     {
+        if (request.Provider is Core.Enums.AIProvider.OpenAI or Core.Enums.AIProvider.Anthropic)
+        {
+            return new LLMChatRequest
+            {
+                Provider = request.Provider,
+                Model = request.Model.Trim(),
+                MaxTokens = request.MaxTokens,
+                SystemPrompt = request.SystemPrompt,
+                ApiKey = request.ApiKey?.Trim(),
+                Messages = [new LLMChatMessage { Role = "user", Content = request.Prompt }]
+            };
+        }
+
         var globalSettings = await GetOrCreateGlobalSettingsAsync(cancellationToken);
 
         return new LLMChatRequest
@@ -119,7 +142,9 @@ public sealed class AISettingsService : IAISettingsService
             TopP = request.TopP,
             SystemPrompt = request.SystemPrompt.Trim(),
             ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? GetProviderApiKey(globalSettings, request.Provider) : request.ApiKey.Trim(),
-            BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? globalSettings.BaseUrl : request.BaseUrl.Trim(),
+            BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl)
+                ? request.Provider == globalSettings.Provider ? globalSettings.BaseUrl : null
+                : request.BaseUrl.Trim(),
             Messages =
             [
                 new LLMChatMessage
@@ -210,7 +235,9 @@ public sealed class AISettingsService : IAISettingsService
                 ? globalSettings.SystemPrompt
                 : agent.AISystemPrompt,
             HasApiKey = !string.IsNullOrWhiteSpace(agent.AIApiKey) || !string.IsNullOrWhiteSpace(GetProviderApiKey(globalSettings, agent.AIProvider ?? globalSettings.Provider)),
-            BaseUrl = string.IsNullOrWhiteSpace(agent.AIBaseUrl) ? globalSettings.BaseUrl : agent.AIBaseUrl,
+            BaseUrl = string.IsNullOrWhiteSpace(agent.AIBaseUrl)
+                ? agent.AIProvider is null || agent.AIProvider == globalSettings.Provider ? globalSettings.BaseUrl : null
+                : agent.AIBaseUrl,
             UsesGlobalSettings = false
         };
     }
@@ -278,7 +305,7 @@ Treat attached context documents as authoritative project knowledge. If the user
         return string.IsNullOrWhiteSpace(value) ? "Not specified" : value.Trim();
     }
 
-    private static string? GetProviderApiKey(AISettings settings, Core.Enums.AIProvider provider)
+    internal static string? GetProviderApiKey(AISettings settings, Core.Enums.AIProvider provider)
     {
         return provider switch
         {

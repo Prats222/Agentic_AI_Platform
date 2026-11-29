@@ -19,10 +19,11 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../api/client'
-import { fallbackModelCatalog, providerDefaults } from '../api/modelCatalog'
+import { fallbackModelCatalog, isPersonalProvider, providerDefaults } from '../api/modelCatalog'
+import { getApiErrorMessage } from '../api/errorMessage'
 import type { ChatMessage } from '../api/types'
 import { SectionHeader } from '../components/SectionHeader'
 
@@ -34,6 +35,13 @@ export function ChatPage() {
   const [conversationId, setConversationId] = useState<string>()
   const [provider, setProvider] = useState('Gemini')
   const [model, setModel] = useState(providerDefaults.Gemini.model)
+  const [apiKey, setApiKey] = useState('')
+  const personal = isPersonalProvider(provider)
+  const personalModels = useMutation({
+    mutationFn: () => apiClient.getPersonalModels(provider, apiKey.trim()),
+    onSuccess: (available) => setModel((current) =>
+      available.some((option) => option.id === current) ? current : available[0]?.id ?? ''),
+  })
   const [prompt, setPrompt] = useState('')
   const [messages, setMessages] = useState<DisplayMessage[]>([])
   const [status, setStatus] = useState('')
@@ -46,16 +54,22 @@ export function ChatPage() {
   const models = useQuery({
     queryKey: ['llmModels', 'chat', provider],
     queryFn: () => apiClient.getModels(provider, true),
+    enabled: !personal,
+    staleTime: 5 * 60 * 1000,
   })
   const modelOptions = useMemo(() => {
+    if (personal) return personalModels.data?.filter((option) => option.provider === provider) ?? []
     const live = models.data?.filter((option) => option.provider === provider) ?? []
     return live.length ? live : (fallbackModelCatalog[provider] ?? []).map((id) => ({ id, name: id }))
-  }, [models.data, provider])
+  }, [models.data, personal, personalModels.data, provider])
+  const modelUnavailable = !personal && models.isSuccess && !!model
+    && !models.data.some((option) => option.id === model)
 
   const openConversation = useCallback((id: string) => {
     const conversation = conversations.data?.find((item) => item.id === id)
     if (!conversation) return
     setConversationId(conversation.id)
+    setApiKey('')
     setProvider(conversation.provider)
     setModel(conversation.model)
     setMessages(conversation.messages.map((message) => ({ id: message.id, role: message.role, content: message.content })))
@@ -70,10 +84,10 @@ export function ChatPage() {
   }, [conversations.data, openConversation])
 
   useEffect(() => {
-    if (modelOptions.length && !modelOptions.some((option) => option.id === model)) {
+    if (!personal && !model && modelOptions.length) {
       setModel(modelOptions[0].id)
     }
-  }, [model, modelOptions])
+  }, [model, modelOptions, personal])
 
   useEffect(() => {
     messagesEnd.current?.scrollIntoView({ behavior: 'smooth' })
@@ -98,11 +112,13 @@ export function ChatPage() {
   function changeProvider(nextProvider: string) {
     setProvider(nextProvider)
     setModel(providerDefaults[nextProvider].model)
+    setApiKey('')
+    personalModels.reset()
   }
 
   async function sendMessage() {
     const text = prompt.trim()
-    if (!text || isStreaming) return
+    if (!text || !model.trim() || modelUnavailable || (personal && !apiKey.trim()) || isStreaming) return
 
     const userMessage: DisplayMessage = { id: crypto.randomUUID(), role: 'user', content: text }
     const assistantId = crypto.randomUUID()
@@ -124,7 +140,8 @@ export function ChatPage() {
           maxTokens: 2048,
           topP: 0.9,
           systemPrompt: 'You are PratsPilot, a precise AI assistant. Use conversation context, answer directly, and cite sources for live web facts.',
-          baseUrl: providerDefaults[provider].baseUrl,
+          baseUrl: providerDefaults[provider]?.baseUrl,
+          apiKey: personal ? apiKey.trim() : undefined,
         },
         {
           onConversation: (value) => setConversationId(value.conversationId),
@@ -208,18 +225,46 @@ export function ChatPage() {
 
         <Paper sx={{ minHeight: 650, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
-            <TextField select size="small" label="Provider" value={provider} onChange={(event) => changeProvider(event.target.value)} disabled={isStreaming} sx={{ minWidth: 150 }}>
+            <TextField select size="small" label="Provider" value={provider} onChange={(event) => changeProvider(event.target.value)} disabled={isStreaming || personalModels.isPending} sx={{ minWidth: 150 }}>
               <MenuItem value="Gemini">Gemini</MenuItem>
               <MenuItem value="Groq">Groq</MenuItem>
               <MenuItem value="Cerebras">Cerebras</MenuItem>
               <MenuItem value="OpenRouter">OpenRouter</MenuItem>
+              <MenuItem value="OpenAI">OpenAI (GPT)</MenuItem>
+              <MenuItem value="Anthropic">Anthropic (Claude)</MenuItem>
             </TextField>
-            <TextField select size="small" label="Model" value={model} onChange={(event) => setModel(event.target.value)} disabled={isStreaming} sx={{ minWidth: 230 }}>
-              {modelOptions.map((option) => <MenuItem key={option.id} value={option.id}>{option.name}</MenuItem>)}
+            <TextField select size="small" label="Model" value={model} onChange={(event) => setModel(event.target.value)}
+              disabled={isStreaming || !modelOptions.length} sx={{ minWidth: 0, flex: 1 }}>
+              {model && (modelUnavailable || !modelOptions.some((option) => option.id === model)) &&
+                <MenuItem value={model} disabled={modelUnavailable}>{model} {modelUnavailable ? '(unavailable)' : '(saved)'}</MenuItem>}
+              {modelOptions.filter((option) => !modelUnavailable || option.id !== model)
+                .map((option) => <MenuItem key={option.id} value={option.id}>{option.name}</MenuItem>)}
             </TextField>
-            <Box sx={{ flex: 1 }} />
             <Chip icon={<SmartToyOutlinedIcon />} label={status || (isStreaming ? 'Thinking...' : 'Ready')} color={isStreaming ? 'primary' : 'default'} variant="outlined" />
           </Stack>
+          {personal && <Stack spacing={1} sx={{ px: 2, py: 1.5 }}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+              <TextField label="Personal API key" type="password" size="small" value={apiKey}
+                autoComplete="off" fullWidth disabled={isStreaming || personalModels.isPending}
+                onChange={(event) => { setApiKey(event.target.value); personalModels.reset() }} />
+              <Button variant="outlined" disabled={!apiKey.trim() || isStreaming || personalModels.isPending}
+                onClick={() => personalModels.mutate()} sx={{ flexShrink: 0 }}>
+                {personalModels.isPending ? 'Loading...' : 'Load models'}
+              </Button>
+            </Stack>
+            <Typography variant="caption" color="text.secondary">
+              {provider === 'OpenAI'
+                ? 'Use an OpenAI Platform API key. ChatGPT Plus and Pro are billed separately from API usage.'
+                : 'Use a workspace-scoped Claude Console API key. Eligible plans may include API credits after linking the Console.'}
+              {' '}The key is not saved.
+            </Typography>
+            {personalModels.isError && <Alert severity="error">{getApiErrorMessage(personalModels.error)}</Alert>}
+            {personalModels.isSuccess && !modelOptions.length && <Alert severity="warning">No compatible chat models found for this key.</Alert>}
+          </Stack>}
+          {!personal && (models.isError || (!models.isPending && !modelOptions.length)) &&
+            <Alert severity="warning">No usable models listed. Check this provider's API access in AI Settings or choose a different provider.</Alert>}
+          {modelUnavailable && modelOptions.some((option) => option.id !== model) &&
+            <Alert severity="warning">This saved model is unavailable. Select another model to continue.</Alert>}
 
           <Box sx={{ flex: 1, minHeight: 430, maxHeight: '58vh', overflowY: 'auto', p: { xs: 2, md: 3 } }}>
             {!messages.length && (
@@ -281,7 +326,7 @@ export function ChatPage() {
                 </Tooltip>
               ) : (
                 <Tooltip title="Send message">
-                  <span><IconButton color="primary" disabled={!prompt.trim()} onClick={() => void sendMessage()} sx={{ width: 48, height: 48 }}><SendRoundedIcon /></IconButton></span>
+                  <span><IconButton color="primary" disabled={!prompt.trim() || !model || modelUnavailable || (personal && !apiKey.trim())} onClick={() => void sendMessage()} sx={{ width: 48, height: 48 }}><SendRoundedIcon /></IconButton></span>
                 </Tooltip>
               )}
             </Stack>

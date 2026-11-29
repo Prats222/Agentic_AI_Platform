@@ -158,6 +158,9 @@ builder.Services.AddScoped<ILLMProvider, GeminiProvider>();
 builder.Services.AddScoped<ILLMProvider, OpenRouterProvider>();
 builder.Services.AddScoped<ILLMProvider, GroqProvider>();
 builder.Services.AddScoped<ILLMProvider, CerebrasProvider>();
+builder.Services.AddScoped<ILLMProvider, OpenAIProvider>();
+builder.Services.AddScoped<ILLMProvider, AnthropicProvider>();
+builder.Services.AddScoped<ModelCatalogService>();
 builder.Services.AddScoped<ILLMProviderFactory, LLMProviderFactory>();
 builder.Services.AddScoped<IToolExecutionService, ToolExecutionService>();
 builder.Services.AddScoped<IToolExecutor, CalculatorToolExecutor>();
@@ -180,6 +183,10 @@ builder.Services.AddHttpClient("llm", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(120);
 });
+builder.Services.AddHttpClient("llm-catalog", client => client.Timeout = TimeSpan.FromSeconds(8))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddHttpClient("llm-byok", client => client.Timeout = TimeSpan.FromSeconds(120))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("brevo-email", client =>
 {
     client.BaseAddress = new Uri("https://api.brevo.com/v3/");
