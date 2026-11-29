@@ -1,29 +1,41 @@
-import { Alert, Box, Button, IconButton, Paper, Stack, Tab, Tabs, TextField, Tooltip, Typography } from '@mui/material'
+import { Alert, Box, Button, IconButton, InputAdornment, Paper, Stack, Tab, Tabs, TextField, Tooltip, Typography } from '@mui/material'
 import LoginIcon from '@mui/icons-material/Login'
 import RocketLaunchIcon from '@mui/icons-material/RocketLaunch'
-import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
-import EmojiEventsIcon from '@mui/icons-material/EmojiEvents'
 import GitHubIcon from '@mui/icons-material/GitHub'
 import LanguageIcon from '@mui/icons-material/Language'
 import LinkedInIcon from '@mui/icons-material/LinkedIn'
+import VisibilityIcon from '@mui/icons-material/Visibility'
+import VisibilityOffIcon from '@mui/icons-material/VisibilityOff'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { Navigate } from 'react-router-dom'
 import axios from 'axios'
 import { Logo } from '../components/Logo'
+import { LoginShowcase } from '../components/LoginShowcase'
 import { apiClient } from '../api/client'
 import { useAuth } from '../state/AuthContext'
 
 export function LoginPage() {
   const { login, signUp, isAuthenticated } = useAuth()
-  const [mode, setMode] = useState<'admin' | 'user' | 'signup'>('user')
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin')
   const [displayName, setDisplayName] = useState('Platform Builder')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [passwordVisible, setPasswordVisible] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [loading, setLoading] = useState(false)
   const [resending, setResending] = useState(false)
+
+  function changeMode(nextMode: typeof mode) {
+    setMode(nextMode)
+    setError('')
+    setSuccess('')
+    setEmail('')
+    setPassword('')
+    setPasswordVisible(false)
+    if (nextMode === 'signup') setDisplayName('Platform Builder')
+  }
 
   if (isAuthenticated) {
     return <Navigate to="/" replace />
@@ -50,7 +62,9 @@ export function LoginPage() {
     setSuccess('')
     try {
       const result = await signUp(displayName, email, password)
-      setMode('user')
+      setMode('signin')
+      setPassword('')
+      setPasswordVisible(false)
       setSuccess(
         result.confirmationEmailSent
           ? `Account created. You can sign in now. We also sent an optional verification link to ${result.email}.`
@@ -97,83 +111,109 @@ export function LoginPage() {
           minHeight: { xs: 'auto', md: 'calc(100vh - 48px)' },
           display: 'grid',
           gridTemplateColumns: { xs: '1fr', md: '1.12fr 0.88fr' },
+          gridTemplateAreas: { xs: '"form" "preview"', md: '"preview form"' },
           overflow: 'hidden',
           background: 'linear-gradient(145deg, rgba(13,22,36,0.98), rgba(7,11,18,0.96))',
         }}
       >
-        <Box sx={{ p: { xs: 3, md: 4 }, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-          <Logo />
-          <Box sx={{ py: { xs: 3, md: 3.5 } }}>
-            <Stack direction="row" spacing={1} sx={{ alignItems: 'center', color: 'primary.main' }}>
-              <EmojiEventsIcon fontSize="small" />
-              <Typography variant="overline" sx={{ fontWeight: 900 }}>
-                Creator vs creator
-              </Typography>
-            </Stack>
-            <Typography variant="h4" sx={{ mt: 0.75, maxWidth: 540 }}>
-              Build your agent. Enter the arena. Let the judge decide.
-            </Typography>
-          </Box>
-          <Box
-            sx={{
-              position: 'relative',
-              overflow: 'hidden',
-              borderRadius: 2,
-              border: '1px solid',
-              borderColor: 'divider',
-              bgcolor: '#070b12',
-              boxShadow: '0 18px 44px rgba(0,0,0,0.34)',
-            }}
+        <Box
+          component="form"
+          onSubmit={mode === 'signup' ? handleSignUp : handleSubmit}
+          sx={{
+            gridArea: 'form',
+            minWidth: 0,
+            p: { xs: 2.5, md: 4, lg: 5 },
+            bgcolor: 'rgba(255,255,255,0.035)',
+            borderLeft: { md: '1px solid' },
+            borderColor: 'divider',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+            gap: 2.2,
+          }}
+        >
+          <Box sx={{ display: { md: 'none' }, mb: 1 }}><Logo /></Box>
+          <Typography variant="h5">{mode === 'signup' ? 'Create account' : 'Sign in'}</Typography>
+          <Tabs
+            value={mode}
+            onChange={(_, value) => changeMode(value)}
+            variant="fullWidth"
+            sx={{ minHeight: 42, '& .MuiTab-root': { minWidth: 0, px: 0.5 } }}
           >
-            <Box
-              component="video"
-              autoPlay
-              loop
-              muted
-              playsInline
-              preload="metadata"
-              poster="/media/arena-preview.jpg"
-              aria-label="PratsPilot Agent Battle Arena preview"
-              sx={{ width: '100%', aspectRatio: '16 / 9', objectFit: 'cover', display: 'block' }}
+            <Tab value="signin" label="Sign in" />
+            <Tab value="signup" label="Register" />
+          </Tabs>
+          {mode === 'signup' && (
+            <TextField
+              label="Display Name"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              fullWidth
+            />
+          )}
+          <TextField label="Email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth />
+          <TextField
+            label="Password"
+            type={passwordVisible ? 'text' : 'password'}
+            autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            slotProps={{
+              input: {
+                endAdornment: (
+                  <InputAdornment position="end">
+                    <Tooltip title={passwordVisible ? 'Hide password' : 'Show password'}>
+                      <IconButton
+                        type="button"
+                        edge="end"
+                        aria-label={passwordVisible ? 'Hide password' : 'Show password'}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => setPasswordVisible((visible) => !visible)}
+                      >
+                        {passwordVisible ? <VisibilityOffIcon /> : <VisibilityIcon />}
+                      </IconButton>
+                    </Tooltip>
+                  </InputAdornment>
+                ),
+              },
+            }}
+            fullWidth
+          />
+          {error && <Alert severity="error">{error}</Alert>}
+          {success && <Alert severity="success">{success}</Alert>}
+          <Button type="submit" size="large" variant="contained" startIcon={<LoginIcon />} disabled={loading}>
+            {loading ? 'Working...' : mode === 'signup' ? 'Create account' : 'Enter PratsPilot'}
+          </Button>
+          {mode === 'signin' && (
+            <Button
+              type="button"
+              variant="text"
+              onClick={handleResendConfirmation}
+              disabled={resending}
             >
-              <source src="/media/arena-preview.mp4" type="video/mp4" />
-            </Box>
-            <Box
-              sx={{
-                position: 'absolute',
-                inset: 'auto 0 0',
-                p: 2,
-                pt: 5,
-                background: 'linear-gradient(transparent, rgba(4,7,13,0.96))',
-              }}
-            >
-              <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-                <Box>
-                  <Typography variant="subtitle2" sx={{ fontWeight: 900 }}>
-                    Production Bug-Fix Duel
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Two agents. One challenge. One winner.
-                  </Typography>
-                </Box>
-                <Stack direction="row" spacing={0.6} sx={{ alignItems: 'center', color: 'secondary.main' }}>
-                  <AutoAwesomeIcon fontSize="small" />
-                  <Typography variant="caption" sx={{ fontWeight: 900 }}>
-                    AI judged
-                  </Typography>
-                </Stack>
-              </Stack>
-            </Box>
-          </Box>
+              {resending ? 'Sending...' : 'Resend verification email'}
+            </Button>
+          )}
+          <Alert severity="warning" variant="outlined">
+            Free hosting may take about 30 seconds to wake after inactivity. If the first sign-in attempt fails, wait briefly and try again.
+          </Alert>
+          {mode === 'signup' && (
+            <Typography variant="caption" color="text.secondary">
+              Use a valid email. Password needs 8+ characters with uppercase, lowercase, number, and special character.
+            </Typography>
+          )}
+        </Box>
+        <Box sx={{ gridArea: 'preview', p: { xs: 2.5, md: 4 }, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+          <Box sx={{ display: { xs: 'none', md: 'block' }, mb: 3 }}><Logo /></Box>
+          <Box sx={{ my: { md: 'auto' } }}><LoginShowcase /></Box>
           <Stack
             direction="row"
-            spacing={2}
-            sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', color: 'secondary.main', mt: 'auto', pt: 3 }}
+            sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1.5, color: 'secondary.main', pt: 3 }}
           >
             <Stack direction="row" spacing={1.2} sx={{ alignItems: 'center' }}>
               <RocketLaunchIcon />
               <Typography variant="body2" sx={{ fontWeight: 800 }}>
-                Connected to ASP.NET Core + PostgreSQL
+                Connected to ASP.NET Core + SQL Server
               </Typography>
             </Stack>
             <Stack direction="row" spacing={0.5} aria-label="Prateek Mishra links">
@@ -215,93 +255,6 @@ export function LoginPage() {
               </Tooltip>
             </Stack>
           </Stack>
-        </Box>
-        <Box
-          component="form"
-          onSubmit={mode === 'signup' ? handleSignUp : handleSubmit}
-          sx={{
-            p: { xs: 3, md: 5 },
-            bgcolor: 'rgba(255,255,255,0.035)',
-            borderLeft: { md: '1px solid' },
-            borderColor: 'divider',
-            display: 'flex',
-            flexDirection: 'column',
-            justifyContent: 'center',
-            gap: 2.2,
-          }}
-        >
-          <Typography variant="h5">{mode === 'signup' ? 'Create account' : mode === 'admin' ? 'Admin sign in' : 'User sign in'}</Typography>
-          <Tabs
-            value={mode}
-            onChange={(_, value) => {
-              setMode(value)
-              setError('')
-              setSuccess('')
-              if (value === 'admin' || value === 'user') {
-                setEmail('')
-                setPassword('')
-              }
-              if (value === 'signup') {
-                setEmail('')
-                setPassword('')
-                setDisplayName('Platform Builder')
-              }
-            }}
-            sx={{ minHeight: 42 }}
-          >
-            <Tab value="admin" label="Admin login" />
-            <Tab value="user" label="User login" />
-            <Tab value="signup" label="Register" />
-          </Tabs>
-          {mode === 'signup' && (
-            <TextField
-              label="Display Name"
-              value={displayName}
-              onChange={(event) => setDisplayName(event.target.value)}
-              fullWidth
-            />
-          )}
-          <TextField label="Email" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth />
-          <TextField
-            label="Password"
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            fullWidth
-          />
-          {error && <Alert severity="error">{error}</Alert>}
-          {success && <Alert severity="success">{success}</Alert>}
-          <Button type="submit" size="large" variant="contained" startIcon={<LoginIcon />} disabled={loading}>
-            {loading ? 'Working...' : mode === 'signup' ? 'Create account' : 'Enter PratsPilot'}
-          </Button>
-          {mode === 'user' && (
-            <Button
-              type="button"
-              variant="text"
-              onClick={handleResendConfirmation}
-              disabled={resending}
-            >
-              {resending ? 'Sending...' : 'Resend verification email'}
-            </Button>
-          )}
-          <Alert severity="warning" variant="outlined">
-            Free hosting may take about 30 seconds to wake after inactivity. If the first sign-in attempt fails, wait briefly and try again.
-          </Alert>
-          {mode === 'admin' && (
-            <Alert severity="info">
-              Use your configured administrator account. Admin users can access both User Realm and Admin Realm.
-            </Alert>
-          )}
-          {mode === 'user' && (
-            <Typography variant="caption" color="text.secondary">
-              Use the email and password created from Register. Normal users enter User Realm only.
-            </Typography>
-          )}
-          {mode === 'signup' && (
-            <Typography variant="caption" color="text.secondary">
-              Use a valid email. Password needs 8+ characters with uppercase, lowercase, number, and special character.
-            </Typography>
-          )}
         </Box>
       </Paper>
     </Box>
