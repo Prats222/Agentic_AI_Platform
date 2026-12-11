@@ -85,6 +85,11 @@ public sealed class HumanApprovalsController : ControllerBase
             return BadRequest(ApiResponse<HumanApprovalRequestDto>.Fail("Rejected approval requests cannot be approved."));
         }
 
+        if (approval.IsApproved || approval.Execution?.Status != ExecutionStatus.WaitingForApproval)
+        {
+            return Conflict(ApiResponse<HumanApprovalRequestDto>.Fail("This approval is no longer waiting for a decision."));
+        }
+
         approval.IsApproved = true;
         approval.ReviewerComment = request.Comment;
         approval.ReviewedAt = DateTimeOffset.UtcNow;

@@ -21,6 +21,7 @@ import ReplayIcon from '@mui/icons-material/Replay'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { apiClient } from '../api/client'
+import { getApiErrorMessage } from '../api/errorMessage'
 import type { Execution, ExecutionLog } from '../api/types'
 import { DataPanel } from '../components/DataPanel'
 import { SectionHeader } from '../components/SectionHeader'
@@ -122,9 +123,9 @@ export function ExecutionsPage() {
                     variant="outlined"
                     startIcon={<ReplayIcon />}
                     onClick={() => retry.mutate(row.id)}
-                    disabled={row.status !== 'Failed' || retry.isPending}
+                    disabled={!row.canRetryModel || retry.isPending}
                   >
-                    Retry
+                    Retry model
                   </Button>
                 ),
               },
@@ -161,9 +162,9 @@ export function ExecutionsPage() {
                         Copy
                       </Button>
                       <Chip size="small" color={selected.status === 'Completed' ? 'success' : selected.status === 'Failed' ? 'error' : 'primary'} label={selected.status} />
-                      {selected.status === 'Failed' && (
+                      {selected.canRetryModel && (
                         <Button size="small" variant="contained" startIcon={<ReplayIcon />} onClick={() => retry.mutate(selected.id)} disabled={retry.isPending}>
-                          Retry
+                          Retry model
                         </Button>
                       )}
                     </Stack>
@@ -180,6 +181,11 @@ export function ExecutionsPage() {
                     >
                       {selected.errorMessage}
                     </Alert>
+                  )}
+                  {selected.status === 'Failed' && !selected.canRetryModel && (
+                    <Typography variant="caption" color="text.secondary">
+                      No saved model request is available for this run. Retry will not rerun its tools.
+                    </Typography>
                   )}
                   <Typography
                     component="pre"
@@ -280,10 +286,10 @@ export function ExecutionsPage() {
         </Grid>
       </Grid>
       <Snackbar open={retry.isSuccess} autoHideDuration={3000} anchorOrigin={{ vertical: 'top', horizontal: 'center' }}>
-        <Alert severity="success" variant="filled">Retry queued.</Alert>
+        <Alert severity="success" variant="filled">Model retry queued.</Alert>
       </Snackbar>
       <Snackbar open={retry.isError} autoHideDuration={4500} anchorOrigin={{ vertical: 'top', horizontal: 'center' }}>
-        <Alert severity="error" variant="filled">Retry failed. Check login permissions and API logs.</Alert>
+        <Alert severity="error" variant="filled">{getApiErrorMessage(retry.error, 'Could not queue the model retry.')}</Alert>
       </Snackbar>
     </Box>
   )

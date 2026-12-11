@@ -196,6 +196,7 @@ export type Execution = {
   inputJson: string
   outputJson?: string
   errorMessage?: string
+  canRetryModel?: boolean
   durationMs?: number
   provider?: string
   model?: string

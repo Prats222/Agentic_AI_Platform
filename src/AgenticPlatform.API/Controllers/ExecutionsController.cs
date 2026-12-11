@@ -86,33 +86,46 @@ public sealed class ExecutionsController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse<ExecutionDto>), StatusCodes.Status404NotFound)]
     public async Task<ActionResult<ApiResponse<ExecutionDto>>> RetryExecution(Guid id, CancellationToken cancellationToken)
     {
+        var realmId = RealmAccess.ResolveRealmId(this);
+        if (!RealmAccess.CanAccessRealm(this, realmId))
+        {
+            return Forbid();
+        }
+
         var previousExecution = await _unitOfWork.Executions.GetByIdAsync(id, cancellationToken);
         if (previousExecution is null
-            || previousExecution.RealmId != RealmAccess.ResolveRealmId(this)
+            || previousExecution.RealmId != realmId
             || (!User.IsAdmin() && previousExecution.TriggeredByUserId != GetCurrentUserId()))
         {
             return NotFound(ApiResponse<ExecutionDto>.Fail("Execution was not found."));
         }
 
-        var retry = new Execution
+        if (previousExecution.Status != ExecutionStatus.Failed || previousExecution.ModelRetryStateJson is null)
         {
-            TargetType = previousExecution.TargetType,
-            RealmId = previousExecution.RealmId,
-            Status = ExecutionStatus.Pending,
-            AgentId = previousExecution.AgentId,
-            WorkflowId = previousExecution.WorkflowId,
-            TriggeredByUserId = GetCurrentUserId(),
-            InputJson = previousExecution.InputJson
-        };
+            return Conflict(ApiResponse<ExecutionDto>.Fail("No saved model request is available. Retry will not restart the execution or rerun its tools."));
+        }
 
-        await _unitOfWork.Executions.AddAsync(retry, cancellationToken);
-        await _unitOfWork.SaveChangesAsync(cancellationToken);
-        await _executionQueue.QueueAsync(retry.Id, cancellationToken);
+        var queued = await _unitOfWork.Executions.Query()
+            .Where(execution => execution.Id == id && execution.Status == ExecutionStatus.Failed
+                && execution.ModelRetryStateJson != null)
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(execution => execution.Status, ExecutionStatus.Pending)
+                .SetProperty(execution => execution.ErrorMessage, (string?)null)
+                .SetProperty(execution => execution.CompletedAt, (DateTimeOffset?)null), cancellationToken);
+        if (queued == 0)
+        {
+            return Conflict(ApiResponse<ExecutionDto>.Fail("This model retry is already queued."));
+        }
+
+        previousExecution.Status = ExecutionStatus.Pending;
+        previousExecution.ErrorMessage = null;
+        previousExecution.CompletedAt = null;
+        await _executionQueue.QueueAsync(id, CancellationToken.None);
 
         return AcceptedAtAction(
             nameof(GetExecution),
-            new { id = retry.Id, version = HttpContext.GetRequestedApiVersion()?.ToString() ?? "1.0" },
-            ApiResponse<ExecutionDto>.Ok(_mapper.Map<ExecutionDto>(retry), "Execution retry queued successfully."));
+            new { id, version = HttpContext.GetRequestedApiVersion()?.ToString() ?? "1.0" },
+            ApiResponse<ExecutionDto>.Ok(_mapper.Map<ExecutionDto>(previousExecution), "Model retry queued successfully."));
     }
 
     [HttpGet("{id:guid}")]

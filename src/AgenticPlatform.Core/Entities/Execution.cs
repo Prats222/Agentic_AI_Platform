@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AgenticPlatform.Core.Enums;
 
 namespace AgenticPlatform.Core.Entities;
@@ -19,6 +20,8 @@ public sealed class Execution : BaseEntity
     public Guid? TriggeredByUserId { get; set; }
     public string InputJson { get; set; } = "{}";
     public string? OutputJson { get; set; }
+    [JsonIgnore]
+    public string? ModelRetryStateJson { get; set; }
     public string? ErrorMessage { get; set; }
     public double? DurationMs { get; set; }
     public string? Provider { get; set; }

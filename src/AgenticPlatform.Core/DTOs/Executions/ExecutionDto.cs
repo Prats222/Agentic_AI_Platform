@@ -14,6 +14,7 @@ public sealed class ExecutionDto
     public string InputJson { get; set; } = "{}";
     public string? OutputJson { get; set; }
     public string? ErrorMessage { get; set; }
+    public bool CanRetryModel { get; set; }
     public double? DurationMs { get; set; }
     public string? Provider { get; set; }
     public string? Model { get; set; }

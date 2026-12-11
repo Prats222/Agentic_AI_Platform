@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgenticPlatform.Core.Constants;
@@ -6,6 +8,7 @@ using AgenticPlatform.Core.Enums;
 using AgenticPlatform.Core.Interfaces;
 using AgenticPlatform.Core.Models.LLM;
 using AgenticPlatform.Infrastructure.Data;
+using AgenticPlatform.Infrastructure.Services.LLM;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -47,9 +50,9 @@ public sealed class ExecutionService : IExecutionService
                 .ThenInclude(agent => agent!.ContextDocuments)
             .FirstOrDefaultAsync(item => item.Id == executionId, cancellationToken);
 
-        if (execution is null)
+        if (execution is not { Status: ExecutionStatus.Pending })
         {
-            _logger.LogWarning("Execution {ExecutionId} was not found.", executionId);
+            _logger.LogWarning("Execution {ExecutionId} is missing or is no longer pending.", executionId);
             return;
         }
 
@@ -61,18 +64,15 @@ public sealed class ExecutionService : IExecutionService
 
         try
         {
-            string outputJson;
+            var retry = execution.ModelRetryStateJson is { } state
+                ? JsonSerializer.Deserialize<ExecutionModelRetry>(state)
+                    ?? throw new InvalidOperationException("The saved model request is invalid.")
+                : null;
+            execution.ModelRetryStateJson = null;
 
-            if (execution.TargetType == ExecutionTargetType.Agent)
-            {
-                outputJson = await RunAgentAsync(execution, cancellationToken);
-            }
-            else
-            {
-                outputJson = await RunWorkflowAsync(execution, cancellationToken);
-            }
-
-            execution.OutputJson = outputJson;
+            execution.OutputJson = execution.TargetType == ExecutionTargetType.Agent
+                ? await RunAgentAsync(execution, retry, cancellationToken)
+                : await RunWorkflowAsync(execution, retry, cancellationToken);
             execution.DurationMs = (DateTimeOffset.UtcNow - executionStartedAt).TotalMilliseconds;
             if (execution.Status == ExecutionStatus.Running)
             {
@@ -86,14 +86,24 @@ public sealed class ExecutionService : IExecutionService
             execution.Status = ExecutionStatus.Failed;
             execution.CompletedAt = DateTimeOffset.UtcNow;
             execution.DurationMs = (DateTimeOffset.UtcNow - executionStartedAt).TotalMilliseconds;
-            execution.ErrorMessage = ex.Message;
+            execution.ErrorMessage = Truncate(ex.Message, 3900);
+            if (ex is ModelCallFailedException failure)
+            {
+                var checkpoint = JsonSerializer.Serialize(new ExecutionModelRetry(failure.Call, failure.Workflow));
+                if (Encoding.UTF8.GetByteCount(checkpoint) <= 512 * 1024)
+                {
+                    execution.ModelRetryStateJson = checkpoint;
+                }
+                execution.Provider = failure.Call.Provider.ToString();
+                execution.Model = failure.Call.Model;
+            }
             AddLog(execution.Id, ExecutionLogLevel.Error, "Execution failed.", JsonSerializer.Serialize(new { ex.Message }));
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task<string> RunAgentAsync(Execution execution, CancellationToken cancellationToken)
+    private async Task<string> RunAgentAsync(Execution execution, ExecutionModelRetry? retry, CancellationToken cancellationToken)
     {
         if (execution.Agent is null)
         {
@@ -101,7 +111,9 @@ public sealed class ExecutionService : IExecutionService
         }
 
         var prompt = BuildPromptFromJson(execution.InputJson);
-        var response = await RunAgentByIdAsync(execution.Agent.Id, prompt, execution.Id, cancellationToken);
+        var response = retry is null
+            ? await RunAgentByIdAsync(execution.Agent.Id, prompt, execution.Id, cancellationToken)
+            : await ResumeModelCallAsync(execution, execution.Agent.Id, retry.Call, cancellationToken);
 
         return JsonSerializer.Serialize(new
         {
@@ -117,7 +129,7 @@ public sealed class ExecutionService : IExecutionService
         });
     }
 
-    private async Task<string> RunWorkflowAsync(Execution execution, CancellationToken cancellationToken)
+    private async Task<string> RunWorkflowAsync(Execution execution, ExecutionModelRetry? retry, CancellationToken cancellationToken)
     {
         if (execution.Workflow is null)
         {
@@ -126,11 +138,21 @@ public sealed class ExecutionService : IExecutionService
 
         AddLog(execution.Id, ExecutionLogLevel.Information, $"Workflow '{execution.Workflow.Name}' started.");
         var originalInputJson = execution.InputJson;
-        var currentInputJson = execution.InputJson;
-        var stepOutputs = new List<WorkflowStepRuntimeOutput>();
-
         var orderedSteps = execution.Workflow.Steps.OrderBy(step => step.Order).ToArray();
-        for (var index = 0; index < orderedSteps.Length; index++)
+        var planHash = Hash(JsonSerializer.Serialize(orderedSteps.Select(step => new
+        {
+            step.Id, step.Order, step.StepType, step.AgentId, step.ToolId,
+            step.InputMappingJson, step.ConfigurationJson, step.ContinueOnError
+        })));
+        var stepOutputs = retry?.Workflow?.CompletedSteps.ToList() ?? ReadApprovalProgress(execution.OutputJson, orderedSteps, planHash);
+        if (retry is not null && (retry.Workflow is null || retry.Workflow.PlanHash != planHash
+            || stepOutputs.Count >= orderedSteps.Length || orderedSteps[stepOutputs.Count].Id != retry.Workflow.StepId))
+        {
+            throw new InvalidOperationException("The workflow changed since the model failed. No tools were rerun.");
+        }
+
+        var currentInputJson = stepOutputs.LastOrDefault()?.OutputJson ?? originalInputJson;
+        for (var index = stepOutputs.Count; index < orderedSteps.Length; index++)
         {
             var step = orderedSteps[index];
             try
@@ -152,7 +174,8 @@ public sealed class ExecutionService : IExecutionService
                     var next = index + 1 < orderedSteps.Length ? orderedSteps[index + 1] : null;
                     var handoffTool = next?.StepType == WorkflowStepType.Tool && UsesAgentJson(next.InputMappingJson)
                         ? next.Tool : null;
-                    stepOutputJson = await RunAgentStepAsync(execution.Id, step, stepInputJson, handoffTool, cancellationToken);
+                    var pendingCall = retry?.Workflow?.StepId == step.Id ? retry.Call : null;
+                    stepOutputJson = await RunAgentStepAsync(execution, step, stepInputJson, handoffTool, pendingCall, cancellationToken);
                 }
 
                 currentInputJson = stepOutputJson;
@@ -188,6 +211,11 @@ public sealed class ExecutionService : IExecutionService
                     ex.Message));
                 AddLog(execution.Id, ExecutionLogLevel.Warning, $"Step {step.Order}: {step.Name} failed but workflow continued.", JsonSerializer.Serialize(new { ex.Message }));
             }
+            catch (ModelCallFailedException ex)
+            {
+                ex.Workflow = new WorkflowRetryProgress(planHash, step.Id, stepOutputs.ToArray());
+                throw;
+            }
         }
 
         var finalOutputJson = stepOutputs.LastOrDefault(stepOutput => stepOutput.StepType != WorkflowStepType.HumanApproval && stepOutput.Error is null)?.OutputJson
@@ -202,6 +230,7 @@ public sealed class ExecutionService : IExecutionService
             input = TryDeserialize(execution.InputJson),
             finalOutput = TryDeserialize(finalOutputJson),
             runtimeState = TryDeserialize(currentInputJson),
+            workflowPlanHash = planHash,
             steps = stepOutputs.Select(stepOutput => new
             {
                 stepId = stepOutput.StepId,
@@ -214,6 +243,37 @@ public sealed class ExecutionService : IExecutionService
             }),
             completedAt = DateTimeOffset.UtcNow
         });
+    }
+
+    private static List<WorkflowStepRuntimeOutput> ReadApprovalProgress(string? savedOutput, WorkflowStep[] steps, string planHash)
+    {
+        if (savedOutput is null)
+        {
+            return [];
+        }
+
+        using var document = JsonDocument.Parse(savedOutput);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("runtimeState", out var state)
+            || state.ValueKind != JsonValueKind.Object
+            || !state.TryGetProperty("waitingForApproval", out var waiting) || waiting.ValueKind != JsonValueKind.True)
+        {
+            return [];
+        }
+
+        var savedSteps = root.GetProperty("steps").EnumerateArray().ToArray();
+        if ((root.TryGetProperty("workflowPlanHash", out var hash) && hash.GetString() != planHash)
+            || savedSteps.Length == 0 || savedSteps.Length > steps.Length
+            || steps[savedSteps.Length - 1].StepType != WorkflowStepType.HumanApproval
+            || savedSteps.Where((saved, index) => saved.GetProperty("stepId").GetGuid() != steps[index].Id).Any())
+        {
+            throw new InvalidOperationException("The workflow changed while waiting for approval. No tools were rerun.");
+        }
+
+        return savedSteps.Take(savedSteps.Length - 1).Select((saved, index) =>
+            new WorkflowStepRuntimeOutput(steps[index].Id, steps[index].Name, steps[index].Order, steps[index].StepType,
+                saved.GetProperty("input").GetRawText(), saved.GetProperty("output").GetRawText(),
+                saved.GetProperty("error").GetString())).ToList();
     }
 
     private static string BuildStepInputJson(
@@ -428,7 +488,8 @@ public sealed class ExecutionService : IExecutionService
             && document.RootElement.TryGetProperty("unwrapAgentJson", out var unwrap) && unwrap.ValueKind == JsonValueKind.True;
     }
 
-    private async Task<string> RunAgentStepAsync(Guid executionId, WorkflowStep step, string inputJson, Tool? handoffTool, CancellationToken cancellationToken)
+    private async Task<string> RunAgentStepAsync(Execution execution, WorkflowStep step, string inputJson, Tool? handoffTool,
+        AgentModelCall? retry, CancellationToken cancellationToken)
     {
         if (step.AgentId is null)
         {
@@ -436,7 +497,9 @@ public sealed class ExecutionService : IExecutionService
         }
 
         var prompt = BuildPromptFromJson(inputJson);
-        var response = await RunAgentByIdAsync(step.AgentId.Value, prompt, executionId, cancellationToken, handoffTool);
+        var response = retry is null
+            ? await RunAgentByIdAsync(step.AgentId.Value, prompt, execution.Id, cancellationToken, handoffTool)
+            : await ResumeModelCallAsync(execution, step.AgentId.Value, retry, cancellationToken);
 
         return JsonSerializer.Serialize(new
         {
@@ -560,11 +623,27 @@ public sealed class ExecutionService : IExecutionService
         var totalInputTokens = 0;
         var totalOutputTokens = 0;
         string? finalContent = null;
+        var completedTools = agent.Tools.Where(tool => toolContexts.Any(context => context.ToolName == tool.Name)
+            || (webContext is not null && tool.Category.Equals(BuiltInToolCategories.WebSearch, StringComparison.OrdinalIgnoreCase)))
+            .Select(tool => tool.Id).ToHashSet();
 
         for (var round = 0; round < 4; round++)
         {
             totalInputTokens += EstimateTokens(string.Join("\n", messages.Select(message => message.Content)));
-            var response = await provider.ChatAsync(chatRequest, cancellationToken);
+            LLMChatResponse response;
+            bool retried;
+            try
+            {
+                (response, retried) = await ModelCallRetry.SendAsync(provider, chatRequest, () =>
+                    AddLog(executionId, ExecutionLogLevel.Warning, "Retrying only the failed LLM call with the same context."),
+                    cancellationToken);
+            }
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested && ModelCallRetry.CanResume(error))
+            {
+                throw new ModelCallFailedException(new AgentModelCall(agentId, chatRequest.Provider, chatRequest.Model,
+                    Hash(chatRequest.BaseUrl), chatRequest.SystemPrompt, chatRequest.Messages.ToArray(),
+                    chatRequest.Temperature, chatRequest.TopP, chatRequest.MaxTokens, totalInputTokens, totalOutputTokens), error);
+            }
             totalOutputTokens += EstimateTokens(response.Content);
 
             if (!TryParseToolCall(response.Content, agent.Tools, out var toolCall))
@@ -584,6 +663,11 @@ public sealed class ExecutionService : IExecutionService
                 throw new InvalidOperationException($"The model requested an unavailable tool: {toolCall.ToolReference}.");
             }
 
+            if (retried && completedTools.Contains(tool.Id))
+            {
+                throw new InvalidOperationException("The retried model asked to repeat a completed tool call. The tool was not rerun.");
+            }
+
             AddLog(executionId, ExecutionLogLevel.Information, $"Agent requested attached tool '{tool.Name}'.", toolCall.ArgumentsJson);
             var toolResult = await _toolExecutionService.ExecuteAsync(tool.Id, toolCall.ArgumentsJson, cancellationToken);
             if (toolResult is null || !toolResult.Succeeded || string.IsNullOrWhiteSpace(toolResult.ResultJson))
@@ -600,6 +684,7 @@ public sealed class ExecutionService : IExecutionService
             }
 
             AddLog(executionId, ExecutionLogLevel.Information, $"Attached tool '{tool.Name}' executed successfully.", toolResult.ResultJson);
+            completedTools.Add(tool.Id);
             messages.Add(new LLMChatMessage { Role = "assistant", Content = response.Content });
             messages.Add(new LLMChatMessage
             {
@@ -636,6 +721,53 @@ public sealed class ExecutionService : IExecutionService
         }));
 
         return new AgentRunResult(chatRequest.Provider, chatRequest.Model, finalContent);
+    }
+
+    private async Task<AgentRunResult> ResumeModelCallAsync(Execution execution, Guid agentId, AgentModelCall saved, CancellationToken ct)
+    {
+        var request = await _aiSettingsService.BuildChatRequestAsync(agentId, string.Empty, ct);
+        if (saved.AgentId != agentId || request is null || request.Provider != saved.Provider || Hash(request.BaseUrl) != saved.EndpointHash)
+        {
+            throw new InvalidOperationException("The agent or provider endpoint changed since the model failed. No tools were rerun.");
+        }
+
+        // Reuse the original conversation and resolve credentials from the current settings, never from the checkpoint.
+        request.Model = saved.Model;
+        request.SystemPrompt = saved.SystemPrompt;
+        request.Messages = saved.Messages;
+        request.Temperature = saved.Temperature;
+        request.TopP = saved.TopP;
+        request.MaxTokens = saved.MaxTokens;
+
+        AddLog(execution.Id, ExecutionLogLevel.Information, $"Retrying only {saved.Provider} model '{saved.Model}' with saved context.");
+        var provider = _llmProviderFactory.GetProvider(saved.Provider);
+        LLMChatResponse response;
+        try
+        {
+            response = await provider.ChatAsync(request, ct);
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested && ModelCallRetry.CanResume(error))
+        {
+            throw new ModelCallFailedException(saved, error);
+        }
+
+        var tools = await _dbContext.Agents.AsNoTracking().Where(agent => agent.Id == agentId)
+            .SelectMany(agent => agent.Tools).ToListAsync(ct);
+        if (TryParseToolCall(response.Content, tools, out _))
+        {
+            throw new InvalidOperationException("The retried model requested another tool call. No attached tool was run on retry.");
+        }
+        if (string.IsNullOrWhiteSpace(response.Content))
+        {
+            throw new InvalidOperationException("The retried model did not return a final answer.");
+        }
+
+        execution.Provider = saved.Provider.ToString();
+        execution.Model = saved.Model;
+        execution.EstimatedInputTokens = saved.InputTokens;
+        execution.EstimatedOutputTokens = saved.OutputTokens + EstimateTokens(response.Content);
+        AddLog(execution.Id, ExecutionLogLevel.Information, "Retried LLM call completed without rerunning tools.");
+        return new AgentRunResult(saved.Provider, saved.Model, response.Content);
     }
 
     private async Task<string?> TryBuildWebSearchContextAsync(Agent agent, string prompt, Guid executionId, CancellationToken cancellationToken)
@@ -876,8 +1008,9 @@ public sealed class ExecutionService : IExecutionService
         {
             using var document = JsonDocument.Parse(candidate);
             var root = document.RootElement;
-            var call = root.TryGetProperty("toolCall", out var nestedCall) ? nestedCall : root;
-            var reference = call.TryGetProperty("toolId", out var toolId) && toolId.ValueKind == JsonValueKind.String
+            var call = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("toolCall", out var nestedCall) ? nestedCall : root;
+            var reference = call.ValueKind != JsonValueKind.Object ? null
+                : call.TryGetProperty("toolId", out var toolId) && toolId.ValueKind == JsonValueKind.String
                 ? toolId.GetString()
                 : call.TryGetProperty("toolName", out var toolName) && toolName.ValueKind == JsonValueKind.String
                     ? toolName.GetString()
@@ -1035,6 +1168,21 @@ public sealed class ExecutionService : IExecutionService
     private static int EstimateTokens(string value)
     {
         return Math.Max(1, (int)Math.Ceiling(value.Length / 4.0));
+    }
+
+    private static string Hash(string? value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value ?? string.Empty)));
+
+    private sealed record ExecutionModelRetry(AgentModelCall Call, WorkflowRetryProgress? Workflow);
+
+    private sealed record AgentModelCall(Guid AgentId, AIProvider Provider, string Model, string EndpointHash, string SystemPrompt,
+        LLMChatMessage[] Messages, double Temperature, double TopP, int MaxTokens, int InputTokens, int OutputTokens);
+
+    private sealed record WorkflowRetryProgress(string PlanHash, Guid StepId, WorkflowStepRuntimeOutput[] CompletedSteps);
+
+    private sealed class ModelCallFailedException(AgentModelCall call, Exception inner) : Exception(inner.Message, inner)
+    {
+        public AgentModelCall Call { get; } = call;
+        public WorkflowRetryProgress? Workflow { get; set; }
     }
 
     private sealed record AgentRunResult(AIProvider Provider, string Model, string Content);
