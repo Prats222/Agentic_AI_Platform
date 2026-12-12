@@ -1,5 +1,6 @@
 // Run with dotnet run --project tests/ExecutionRetrySmoke on a machine with SQL Server LocalDB.
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgenticPlatform.Core.Constants;
 using AgenticPlatform.Core.Entities;
@@ -83,7 +84,26 @@ try
     var badKey = new FixtureProvider("401");
     await Run(invalid, badKey);
     Check(badKey.Requests.Count == 1 && (await Load(invalid)).ModelRetryStateJson is null, "401 should not be retried");
-    Console.WriteLine("PASS: automatic retry, durable retry, exact Jira context, approval resume, no repeated tools, 429 and 401 policies.");
+
+    var shortLimit = await NewExecution();
+    var throttle = new FixtureProvider(requestTool, "short-429", "test-script");
+    await Run(shortLimit, throttle);
+    Check(throttle.Requests.Count == 3 && toolService.Count(jira.Id) == 4
+        && (await Load(shortLimit)).Status == ExecutionStatus.WaitingForApproval, "short provider cooldown did not resume safely");
+
+    using var transport = new FixtureTransport();
+    var groq = new GroqProvider(transport);
+    var request = new LLMChatRequest { Model = "openai/gpt-oss-120b", ApiKey = "fixture", MaxTokens = 2048,
+        PreferLowReasoning = true, Messages = [new() { Role = "user", Content = "Reply OK" }] };
+    await groq.ChatAsync(request);
+    using var payload = JsonDocument.Parse(transport.Payload!);
+    Check(payload.RootElement.GetProperty("reasoning_effort").GetString() == "low", "GPT OSS workflow reasoning was not lowered");
+    Check(!payload.RootElement.GetProperty("include_reasoning").GetBoolean(), "GPT OSS exposed reasoning unnecessarily");
+    request.Model = "allam-2-7b";
+    await groq.ChatAsync(request);
+    using var otherPayload = JsonDocument.Parse(transport.Payload!);
+    Check(!otherPayload.RootElement.TryGetProperty("reasoning_effort", out _), "Unsupported model received a reasoning setting");
+    Console.WriteLine("PASS: automatic and durable retry, exact Jira context, approval resume, no repeated tools, provider errors, and Groq-only reasoning settings.");
 
     async Task<Guid> NewExecution()
     {
@@ -136,6 +156,9 @@ sealed class FixtureProvider(params string[] replies) : ILLMProvider, ILLMProvid
     {
         Requests.Add(JsonSerializer.Serialize(new { request.Messages, request.Model, request.SystemPrompt }));
         var reply = replies[Requests.Count - 1];
+        if (reply == "short-429")
+            return Task.FromException<LLMChatResponse>(new LLMProviderException("Groq", HttpStatusCode.TooManyRequests,
+                "Fixture cooldown", TimeSpan.FromMilliseconds(50)));
         return int.TryParse(reply, out var status)
             ? Task.FromException<LLMChatResponse>(new LLMProviderException("Gemini", (HttpStatusCode)status, "Fixture error"))
             : Task.FromResult(new LLMChatResponse { Content = reply });
@@ -157,5 +180,20 @@ sealed class FixtureTools(Guid prepareId, Guid jiraId) : IToolExecutionService
             ResultJson = id == prepareId ? """{"prompt":"Analyze SCRUM-8"}"""
                 : id == jiraId ? """{"summary":"JIRA_FIXTURE_RESULT"}""" : """{"published":true}"""
         });
+    }
+}
+
+sealed class FixtureTransport : HttpMessageHandler, IHttpClientFactory
+{
+    public string? Payload { get; private set; }
+    public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        Payload = await request.Content!.ReadAsStringAsync(ct);
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"choices":[{"message":{"content":"OK"}}]}""", Encoding.UTF8, "application/json")
+        };
     }
 }

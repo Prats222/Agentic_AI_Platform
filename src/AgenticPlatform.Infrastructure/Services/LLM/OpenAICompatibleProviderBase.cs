@@ -52,7 +52,9 @@ public abstract class OpenAICompatibleProviderBase : ILLMProvider
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new LLMProviderException(_providerName, response.StatusCode, raw);
+            var retryAfter = response.Headers.RetryAfter;
+            throw new LLMProviderException(_providerName, response.StatusCode, raw,
+                retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow);
         }
 
         using var document = JsonDocument.Parse(raw);

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -42,12 +43,7 @@ public sealed class ExecutionService : IExecutionService
             .Include(item => item.Workflow)
                 .ThenInclude(workflow => workflow!.Steps.OrderBy(step => step.Order))
                     .ThenInclude(step => step.Tool)
-            .Include(item => item.Workflow)
-                .ThenInclude(workflow => workflow!.Steps.OrderBy(step => step.Order))
-                    .ThenInclude(step => step.Agent)
-                        .ThenInclude(agent => agent!.ContextDocuments)
             .Include(item => item.Agent)
-                .ThenInclude(agent => agent!.ContextDocuments)
             .FirstOrDefaultAsync(item => item.Id == executionId, cancellationToken);
 
         if (execution is not { Status: ExecutionStatus.Pending })
@@ -498,7 +494,7 @@ public sealed class ExecutionService : IExecutionService
 
         var prompt = BuildPromptFromJson(inputJson);
         var response = retry is null
-            ? await RunAgentByIdAsync(step.AgentId.Value, prompt, execution.Id, cancellationToken, handoffTool)
+            ? await RunAgentByIdAsync(step.AgentId.Value, prompt, execution.Id, cancellationToken, handoffTool, workflowStep: true)
             : await ResumeModelCallAsync(execution, step.AgentId.Value, retry, cancellationToken);
 
         return JsonSerializer.Serialize(new
@@ -570,11 +566,11 @@ public sealed class ExecutionService : IExecutionService
         });
     }
 
-    private async Task<AgentRunResult> RunAgentByIdAsync(Guid agentId, string prompt, Guid executionId, CancellationToken cancellationToken, Tool? handoffTool = null)
+    private async Task<AgentRunResult> RunAgentByIdAsync(Guid agentId, string prompt, Guid executionId,
+        CancellationToken cancellationToken, Tool? handoffTool = null, bool workflowStep = false)
     {
         var agent = await _dbContext.Agents
             .AsNoTracking()
-            .Include(item => item.ContextDocuments)
             .Include(item => item.Tools)
             .FirstOrDefaultAsync(item => item.Id == agentId, cancellationToken);
 
@@ -597,6 +593,7 @@ public sealed class ExecutionService : IExecutionService
         {
             throw new InvalidOperationException("Agent target was not found.");
         }
+        chatRequest.PreferLowReasoning = workflowStep && chatRequest.Provider == AIProvider.Groq;
         if (handoffTool is not null)
         {
             chatRequest.SystemPrompt += $"""
@@ -632,19 +629,24 @@ public sealed class ExecutionService : IExecutionService
             totalInputTokens += EstimateTokens(string.Join("\n", messages.Select(message => message.Content)));
             LLMChatResponse response;
             bool retried;
+            var started = Stopwatch.GetTimestamp();
             try
             {
                 (response, retried) = await ModelCallRetry.SendAsync(provider, chatRequest, () =>
-                    AddLog(executionId, ExecutionLogLevel.Warning, "Retrying only the failed LLM call with the same context."),
+                    AddLog(executionId, ExecutionLogLevel.Warning, "Retrying only the failed LLM call with the same context.",
+                        JsonSerializer.Serialize(new { round = round + 1, failedAttemptMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds })),
                     cancellationToken);
             }
             catch (Exception error) when (!cancellationToken.IsCancellationRequested && ModelCallRetry.CanResume(error))
             {
                 throw new ModelCallFailedException(new AgentModelCall(agentId, chatRequest.Provider, chatRequest.Model,
                     Hash(chatRequest.BaseUrl), chatRequest.SystemPrompt, chatRequest.Messages.ToArray(),
-                    chatRequest.Temperature, chatRequest.TopP, chatRequest.MaxTokens, totalInputTokens, totalOutputTokens), error);
+                    chatRequest.Temperature, chatRequest.TopP, chatRequest.MaxTokens, totalInputTokens, totalOutputTokens,
+                    chatRequest.PreferLowReasoning), error);
             }
             totalOutputTokens += EstimateTokens(response.Content);
+            AddLog(executionId, ExecutionLogLevel.Information, $"Model round {round + 1} returned.",
+                JsonSerializer.Serialize(new { durationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds, retried }));
 
             if (!TryParseToolCall(response.Content, agent.Tools, out var toolCall))
             {
@@ -738,13 +740,14 @@ public sealed class ExecutionService : IExecutionService
         request.Temperature = saved.Temperature;
         request.TopP = saved.TopP;
         request.MaxTokens = saved.MaxTokens;
+        request.PreferLowReasoning = saved.PreferLowReasoning;
 
         AddLog(execution.Id, ExecutionLogLevel.Information, $"Retrying only {saved.Provider} model '{saved.Model}' with saved context.");
         var provider = _llmProviderFactory.GetProvider(saved.Provider);
         LLMChatResponse response;
         try
         {
-            response = await provider.ChatAsync(request, ct);
+            response = await ModelCallRetry.ResumeAsync(provider, request, ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested && ModelCallRetry.CanResume(error))
         {
@@ -947,24 +950,6 @@ public sealed class ExecutionService : IExecutionService
 
             Base the answer only on the verified tool output above. Do not invent repository files, technologies, metadata, or results that are absent from it. If the data is insufficient, state exactly what is missing.
             """);
-        }
-
-        if (agent.ContextDocuments.Count > 0)
-        {
-            var contextBlocks = agent.ContextDocuments
-                .Where(document => !string.IsNullOrWhiteSpace(document.ExtractedText))
-                .Select(document => $"### {document.Name}\n{Truncate(document.ExtractedText, 6000)}")
-                .ToArray();
-
-            if (contextBlocks.Length > 0)
-            {
-                sections.Add($"""
-                Attached knowledge base context:
-                {string.Join("\n\n", contextBlocks)}
-
-                Use the attached context when it is relevant. If the answer is present in the context, answer from it directly.
-                """);
-            }
         }
 
         if (agent.Tools.Count > 0)
@@ -1175,7 +1160,8 @@ public sealed class ExecutionService : IExecutionService
     private sealed record ExecutionModelRetry(AgentModelCall Call, WorkflowRetryProgress? Workflow);
 
     private sealed record AgentModelCall(Guid AgentId, AIProvider Provider, string Model, string EndpointHash, string SystemPrompt,
-        LLMChatMessage[] Messages, double Temperature, double TopP, int MaxTokens, int InputTokens, int OutputTokens);
+        LLMChatMessage[] Messages, double Temperature, double TopP, int MaxTokens, int InputTokens, int OutputTokens,
+        bool PreferLowReasoning = false);
 
     private sealed record WorkflowRetryProgress(string PlanHash, Guid StepId, WorkflowStepRuntimeOutput[] CompletedSteps);
 
